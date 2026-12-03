@@ -1,0 +1,7 @@
+# Runtime dependencies for the API/backend foundation (Phase 1).
+# GPU training dependencies (torch, transformers, peft, safetensors,
+# soup-cli==0.78.0) will be added in a separate requirements-gpu.txt in
+# Phase 2 and installed on Kaggle only.
+fastapi==0.115.9
+uvicorn==0.34.0
+pydantic==2.10.6
