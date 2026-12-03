@@ -45,6 +45,19 @@ Training (Phase 2+):
 - Use `tests/fakes.FakeEngine` (test-only) for worker/API flows, and a fake clock for scheduler policy.
 - GPU and performance validation runs on Kaggle only. Record the results in `docs/hypotheses.md` with how they were measured. **Never invent numbers.** Untested hypotheses stay `Pending`.
 
+## Git workflow
+
+- Use the **Feature Branch Workflow**. `main` holds only stable, reviewed implementations.
+- Never implement new features directly on `main`. Each development phase gets its own feature branch (Phase 2: `feat/single-lora-engine`).
+- Check the current branch (`git branch --show-current`) before modifying files.
+- Use **Conventional Commits** (`feat:`, `fix:`, `docs:`, `test:`, `refactor:`, `chore:`, ...).
+- Run all applicable tests before proposing a commit, and report the exact results.
+- Never commit, push, merge, rebase or force-push without the user's explicit approval.
+- Never commit credentials, model weights, virtual environments, caches, or generated training artifacts (adapters, tars, checkpoints).
+- Update the relevant documentation and `docs/progress.md` before completing a phase.
+- Merge completed phases into `main` through Pull Requests, and only after the phase's acceptance criteria are satisfied.
+- GPU-dependent phases are not fully validated until they have been tested on Kaggle. Until then, mark them CPU-validated only.
+
 ## Roadmap
 
 1. **Phase 1: backend foundation** (done). API, auth, job model, scheduler, workers, packaging, CPU tests, docs.
