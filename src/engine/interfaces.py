@@ -64,6 +64,10 @@ class TrainingEngine(ABC):
     def train(self, job: Job, ctx: TrainContext) -> TrainOutcome:
         """Train (or resume) ``job``; see module docstring for obligations."""
 
+    def stats(self) -> dict:
+        """Aggregate, non-sensitive engine counters for /v1/stats."""
+        return {}
+
 
 class EngineUnavailable(RuntimeError):
     pass

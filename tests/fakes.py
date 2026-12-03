@@ -46,6 +46,49 @@ def write_fake_adapter(out_dir: Path, job: Job) -> None:
     write_minimal_safetensors(out_dir / ADAPTER_WEIGHTS_NAME)
 
 
+class FakeRuntime:
+    """TEST-ONLY stand-in for ``TorchDeviceRuntime`` (no torch, no GPU).
+
+    State is a plain dict so tests can see which device trained what and
+    whether a resumed job received its own earlier state.
+    """
+
+    def __init__(self, device: str, *, fail_load: bool = False, pause_every: int = 0, fail_train: bool = False):
+        self.device = device
+        self.fail_load = fail_load
+        self.pause_every = pause_every
+        self.fail_train = fail_train
+        self.loaded = self.warmed = False
+        self.calls: list[tuple[str, Optional[dict]]] = []
+
+    def load(self) -> None:
+        if self.fail_load:
+            raise RuntimeError(f"cannot load model on {self.device}")
+        self.loaded = True
+
+    def warmup(self) -> None:
+        self.warmed = True
+
+    def train(self, job: Job, ctx: TrainContext, resume):
+        assert ctx.device == self.device, "runtime used for the wrong device"
+        self.calls.append((job.id, resume))
+        if self.fail_train:
+            raise RuntimeError("fake training failure")
+        state = resume if resume is not None else {"job": job.id, "devices": [], "steps": 0}
+        assert state["job"] == job.id, "state of another job leaked in"
+        state["devices"].append(self.device)
+        while state["steps"] < job.total_steps:
+            state["steps"] += 1
+            ctx.report_step(state["steps"], 1.0 / state["steps"])
+            if self.pause_every and state["steps"] % self.pause_every == 0 and state["steps"] < job.total_steps:
+                return TrainOutcome(paused=True), state
+        write_fake_adapter(ctx.output_dir, job)
+        return TrainOutcome(), None
+
+    def stats(self) -> dict:
+        return {"jobs": len(self.calls)}
+
+
 class FakeEngine(TrainingEngine):
     name = "test-fake"
 

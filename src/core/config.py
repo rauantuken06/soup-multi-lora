@@ -49,6 +49,17 @@ def _env_float(name: str, default: float) -> float:
     return default if raw is None or raw == "" else float(raw)
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    if raw.strip().lower() in ("1", "true", "yes", "on"):
+        return True
+    if raw.strip().lower() in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name} must be a boolean, got {raw!r}")
+
+
 def _default_data_dir() -> Path:
     return Path(tempfile.gettempdir()) / "soup-multi-lora"
 
@@ -83,6 +94,19 @@ class Settings:
 
     worker_poll_interval_s: float = 0.25
 
+    # GPU engine (Phase 2).
+    model_id: str = BASE_MODEL_ID
+    model_path: str = ""  # local snapshot dir (set by run.sh); empty = model_id
+    attn_implementation: str = "sdpa"  # T4 (sm75): no FlashAttention-2
+    # Max padded tokens per microbatch. 2048 is the reference's own cap
+    # (soup_ref.REF_MICRO_TOKENS); ours counts real padded length, never more.
+    micro_token_budget: int = 2048
+    init_loss_scale: float = 2.0**16
+    min_loss_scale: float = 1.0
+    loss_scale_growth_interval: int = 2000
+    # Real-engine preemption stays off until resume equivalence is verified on Kaggle.
+    engine_preemption: bool = False
+
     @property
     def artifacts_dir(self) -> Path:
         return self.data_dir / "artifacts"
@@ -114,4 +138,12 @@ class Settings:
             max_examples=_env_int("SOUP_MAX_EXAMPLES", d.max_examples),
             max_request_bytes=_env_int("SOUP_MAX_REQUEST_BYTES", d.max_request_bytes),
             worker_poll_interval_s=_env_float("SOUP_WORKER_POLL_INTERVAL_S", d.worker_poll_interval_s),
+            model_id=_env_str("SOUP_MODEL_ID", d.model_id),
+            model_path=_env_str("SOUP_MODEL_PATH", d.model_path),
+            attn_implementation=_env_str("SOUP_ATTN_IMPLEMENTATION", d.attn_implementation),
+            micro_token_budget=_env_int("SOUP_MICRO_TOKEN_BUDGET", d.micro_token_budget),
+            init_loss_scale=_env_float("SOUP_INIT_LOSS_SCALE", d.init_loss_scale),
+            min_loss_scale=_env_float("SOUP_MIN_LOSS_SCALE", d.min_loss_scale),
+            loss_scale_growth_interval=_env_int("SOUP_LOSS_SCALE_GROWTH_INTERVAL", d.loss_scale_growth_interval),
+            engine_preemption=_env_bool("SOUP_ENGINE_PREEMPTION", d.engine_preemption),
         )

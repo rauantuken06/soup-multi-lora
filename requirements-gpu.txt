@@ -1,0 +1,17 @@
+# GPU training stack, installed by run.sh on Kaggle only (never on the local dev machine).
+#
+# torch: NOT listed on purpose. We keep the Kaggle image's preinstalled CUDA build;
+#   reinstalling torch is slow and risks a CUDA mismatch.
+# torchao: run.sh uninstalls it. The image ships torchao 0.10, with which current
+#   PEFT cannot build LoRA (brief §2).
+#
+# Pins are the newest releases published before the brief (2026-11-29) that fall
+# inside soup-cli 0.78.0's own ranges (transformers>=5.16.1,<6; peft>=0.20,<1;
+# trl>=0.29,<1), i.e. what `pip install 'soup-cli[train]==0.78.0'` resolved to
+# when the reference was built.
+# Status: UNVERIFIED until the Kaggle smoke notebook runs. Record `pip freeze`
+# from that run in docs/progress.md.
+soup-cli==0.78.0
+transformers==5.24.1
+peft==0.22.0
+accelerate==1.16.0

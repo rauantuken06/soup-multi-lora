@@ -1,4 +1,6 @@
-# Architecture (Phase 1)
+# Architecture (Phase 2)
+
+> Status legend: **implemented** = code exists; **CPU-verified** = covered by the local test suite; **GPU-unverified** = needs the Kaggle smoke notebook (`notebooks/phase2_smoke.ipynb`) before it can be claimed.
 
 ```text
             HTTP (127.0.0.1:8000, single uvicorn process)
@@ -14,7 +16,14 @@
       └── workers/gpu_worker.py   WorkerPool → GpuWorker i ↔ cuda:i (threads)
                                        |
                 engine/interfaces.py  TrainingEngine (ABC)
-                engine/factory.py     production engine (Phase 1: UnavailableEngine)
+                engine/factory.py     GpuTrainingEngine, or UnavailableEngine if the GPU stack is missing
+                engine/gpu_engine.py  GpuTrainingEngine: readiness, device routing, paused-state store (torch-free)
+                   └── engine/runtime.py   TorchDeviceRuntime per GPU: frozen fp16 Qwen3, tokenizer, warmup
+                         ├── engine/formatting.py  soup-cli formatting + labels (injected; pure Python)
+                         ├── engine/batching.py    step plan, microbatches, token weighting, cursor (pure Python)
+                         ├── engine/lora.py        LoraAdapter + LoraHost (forward hooks)
+                         ├── engine/trainer.py     AMP step loop, loss scaling, clip, AdamW
+                         └── engine/peft_format.py PEFT keys/config (pure Python)
                 adapters/export.py    validate + atomic tar packaging
 ```
 
@@ -42,7 +51,51 @@
 - Each `Job` has its own `threading.Lock`. All mutable state (status, steps, loss, artifact) is read and written under it, and `snapshot()` returns a consistent view.
 - The state machine is `queued → running → {queued (pause), done, failed}` and `queued → failed`. Illegal transitions raise `InvalidTransition`.
 - The scheduler holds one `Condition`. The only lock nesting is scheduler → job, so lock ordering cannot deadlock.
-- Phase 1 workers are threads. Phase 2 may move each GPU into its own process behind the same `Scheduler` and `TrainingEngine` interfaces; Python threads are acceptable when CUDA kernels release the GIL, but this is unverified (see H1).
+- Workers are threads, one per GPU (see "Threads vs processes" below).
+
+## Training engine (Phase 2)
+
+### Persistent model per GPU (implemented, GPU-unverified)
+- `TorchDeviceRuntime.load()` loads Qwen3-0.6B once per device: `dtype=float16`, `attn_implementation="sdpa"` (the T4 is sm75, so FlashAttention-2 is unavailable), `.to("cuda:i")` with no `device_map`, `requires_grad_(False)`, `use_cache=False`, `eval()` (dropout is 0 everywhere).
+- Each device has its own tokenizer, because fast tokenizers are not safe to share across threads.
+- `warmup()` runs real optimizer steps on a throwaway adapter before readiness. `/v1/stats` returns 200 only after **both** devices load and warm up (CPU-verified with fake runtimes). Any failure leaves the service at 503 instead of crashing it.
+- `base_fingerprint()` is an order-sensitive float64 checksum of all base weights. The GPU tests assert it is unchanged after training, after failures, and after pause/resume.
+
+### Adapter lifecycle (implemented; orchestration CPU-verified)
+- Every job, including a resubmission with the same data and seed, gets a new `LoraAdapter`:
+  - FP32 A of shape (r, in), drawn from `U(±1/sqrt(in))`, which equals PEFT's `kaiming_uniform_(a=√5)`.
+  - FP32 B of shape (out, r), all zeros.
+  - Scale `alpha / r`.
+- Initialization draws from a per-job `torch.Generator` seeded with the job seed. Nothing in the engine uses the global torch or Python RNG; example order comes from `random.Random(seed)`.
+- `LoraHost.attached(adapter)` registers forward hooks on the targeted Linear modules and **always** removes them in `finally`. The base modules are never replaced or mutated.
+- After export, the adapter and optimizer become unreachable (no caching). Paused state lives only in `GpuTrainingEngine._suspended[job_id]` and is dropped on completion or failure.
+
+### Step semantics (implemented; math CPU-verified)
+- `StepPlan`: each epoch visits every example once, in seeded order; there are `ceil(n/bs)` logical steps per epoch, the last one taking the remainder; `total_steps = ceil(n/bs) * epochs`.
+- Microbatches are packed longest-first so that `rows × padded_len ≤ 2048`. Each microbatch back-propagates `Σ CE_tokens / N_step`, so the accumulated gradient is exactly that of the step's token-mean loss, whatever the split (`accumulate_token_weighted`, CPU-tested against analytic gradients).
+- CE is computed in FP32 on the selected shifted positions only. Logits are still produced for the whole sequence (answer-only logits is H3).
+- Loss scaling: start at 2^16, back off ×0.5 on overflow, grow ×2 every 2000 good steps. **An overflowed step is recomputed, never skipped.** A non-finite loss, or an overflow at scale < 1, fails the job.
+- Then: unscale, `clip_grad_norm_(1.0)` over this adapter only, AdamW (0.9, 0.999, 1e-8, wd 0.01, `foreach`), constant lr. Each step makes one host sync (loss and grad norm together).
+
+### Export (implemented; layout CPU-verified, PEFT load GPU-unverified)
+- Keys are `base_model.model.<module>.lora_{A,B}.weight` with FP32 tensors and `{"format": "pt"}` metadata. `adapter_config.json` uses only `peft.LoraConfig` fields (`r`, `lora_alpha`, sorted `target_modules`, dropout 0, `bias: none`, no rsLoRA/DoRA).
+- The GPU tests compare our key set and shapes with `get_peft_model(...)` and check that logits from `PeftModel.from_pretrained` match the training-time hooked model.
+
+### Pause/resume (implemented; **disabled by default**)
+- `JobTrainState` holds the adapter, AdamW state, `StepPlan` (orders), `TrainCursor` (epoch, step-in-epoch, done steps), loss scale and encoded examples.
+- On a yield the state moves to CPU. On resume, on any GPU, it moves back, and the optimizer's param identities are preserved. The cursor logic is CPU-verified.
+- `SOUP_ENGINE_PREEMPTION` defaults to **off**. Until `test_pause_resume_matches_uninterrupted` passes on Kaggle, the real engine never yields, so no unverified approximation can affect results.
+
+### Threads vs processes
+Threads are sufficient for **correctness**:
+- no global RNG is used;
+- the CUDA current device is per-thread, and every tensor names its device explicitly;
+- one runtime is driven by exactly one worker thread.
+
+Whether the GIL limits two-GPU **throughput** is H7 (Pending). A process-per-GPU runtime can replace this behind `DeviceRuntime` without API changes.
+
+### Phase 3 hooks
+`LoraHost` is the single place where adapters meet the base model. Multi-adapter batching extends it from "one adapter" to "adapters with row ranges". `Scheduler.next_jobs` already returns several jobs, and the trainer's per-adapter clipping and optimizers are already independent objects.
 
 ## Scheduling policy (deterministic, Phase 1)
 
@@ -61,12 +114,14 @@ For each dispatch:
 - Estimates use characters/4 as a token proxy and uncalibrated constants. Urgency and fast deadlines are therefore rough until they are calibrated on T4s.
 - There is no cross-GPU load balancing beyond "the first idle worker takes the next job", and no affinity or locality.
 - The streak counter is global, not per worker.
-- Preemption is cooperative and only as good as the engine's resume support. The fake engine in tests resumes from `done_steps`; a real engine must also keep LoRA, AdamW and RNG state.
+- Preemption is cooperative. The real engine implements exact resume, but it is disabled by default until it is verified on Kaggle, so in production `should_yield` currently has no effect.
+- OOM during a job fails that job (and frees its state). There is no automatic retry with smaller microbatches yet.
 - All state lives in memory. A process restart loses every job (acceptable for the competition harness).
 - Artifacts are not garbage-collected.
 - `POST` returns 503 until the backend is ready. This is a deliberate choice: accepting jobs that can never run would be worse.
 
 ## Production vs test separation
 
-- `src.main:app` always uses `engine.factory.build_production_engine`, which returns `UnavailableEngine` in Phase 1. As a result, `/v1/stats` returns 503, `POST` returns 503, no workers start, and no adapter can be produced.
+- `src.main:app` always uses `engine.factory.build_production_engine`. With the GPU stack installed it builds `GpuTrainingEngine`; otherwise it builds `UnavailableEngine` (as on the local dev machine). In that case, and whenever a device fails to start, `/v1/stats` and `POST` return 503, no workers start, and no adapter can be produced.
+- GPU integration tests live in `tests/gpu/`, carry the `gpu` marker and are **deselected** unless `--run-gpu` is given. The summary prints how many were not run. With `--run-gpu`, missing CUDA is a failure, not a skip.
 - The `FakeEngine` lives only in `tests/fakes.py`. A test parses every module under `src/` and fails if any of them imports `tests` or mentions `FakeEngine`.
