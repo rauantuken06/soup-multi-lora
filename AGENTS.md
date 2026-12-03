@@ -6,7 +6,11 @@ Soup Backend competition entry: cheap fine-tuning of many LoRAs on one frozen Qw
 
 - One uvicorn process (`run.sh`) serves `127.0.0.1:8000`. All state is in memory.
 - Layers: `api` (HTTP only) → `core.service.Services` (composition root) → `core` (jobs, registry), `scheduler`, `workers`, `engine`, `adapters`. Routes contain no business logic.
-- The engine is injected. `src/engine/factory.py` is the **only** place that picks the production engine, and it must never fall back to a fake. Until a real engine exists, production returns `UnavailableEngine` and reports not-ready.
+- The engine is injected. `src/engine/factory.py` is the **only** place that picks the production engine, and it must never fall back to a fake. It builds `GpuTrainingEngine`. If the GPU stack is missing, it returns `UnavailableEngine` and the service stays not-ready.
+- Keep the GPU engine layered: pure-Python modules (`formatting`, `batching`, `peft_format`, `gpu_engine`) must not import torch, so they stay CPU-testable. Torch lives only in `lora`, `trainer` and `runtime`.
+- Formatting and labels must come from soup-cli 0.78.0's own functions (`format_to_messages`, `build_assistant_only_labels`), never from a re-implementation.
+- No engine code may use the global RNG (`torch.manual_seed`, `random.*`). Use per-job `torch.Generator` and `random.Random(seed)`.
+- Adapters attach to the base model only through `LoraHost.attached(...)`, which always detaches. Never mutate or replace base modules.
 - Test doubles live only in `tests/`. Code under `src/` must never import from `tests/` (enforced by a test).
 - A job becomes `done` only after its tar archive has been written atomically **and** all steps have been reported (`Job.mark_done` enforces this).
 - Lock order is scheduler → job. Never call into the scheduler while holding a job lock.
@@ -41,6 +45,8 @@ Training (Phase 2+):
 ## Testing rules
 
 - `python -m pytest` must pass on CPU with no CUDA, no model downloads and no heavy ML packages.
+- CUDA tests go in `tests/gpu/` with the `gpu` marker. They are deselected by default and run on Kaggle with `python -m pytest tests/gpu --run-gpu -v -s`. Never turn a missing GPU into a pass or a silent skip.
+- Never install torch, transformers, peft or soup-cli locally, and never download model weights locally.
 - Every contract rule has a test. Bug fixes come with a regression test.
 - Use `tests/fakes.FakeEngine` (test-only) for worker/API flows, and a fake clock for scheduler policy.
 - GPU and performance validation runs on Kaggle only. Record the results in `docs/hypotheses.md` with how they were measured. **Never invent numbers.** Untested hypotheses stay `Pending`.
@@ -61,7 +67,7 @@ Training (Phase 2+):
 ## Roadmap
 
 1. **Phase 1: backend foundation** (done). API, auth, job model, scheduler, workers, packaging, CPU tests, docs.
-2. **Phase 2: single-job GPU engine.** Persistent FP16 base per GPU, PEFT-equivalent LoRA, soup-cli formatting, answer-only loss, AdamW per spec, exact step and loss reporting, PEFT export. Correctness tests against a reference PEFT run on Kaggle. Enable readiness only once the model is loaded on both GPUs. Add `requirements-gpu.txt`.
+2. **Phase 2: single-job GPU engine** (implemented on `feat/single-lora-engine`, CPU-validated; Kaggle validation pending). Persistent FP16 base per GPU, PEFT-equivalent LoRA, soup-cli formatting, answer-only loss, AdamW per spec, exact step and loss reporting, PEFT export, readiness gated on both GPUs, `requirements-gpu.txt`, `notebooks/phase2_smoke.ipynb`. Real-engine preemption stays off until resume equivalence is verified.
 3. **Phase 3: throughput.** Multi-LoRA shared forward/backward (H2), answer-only logits (H3), length-aware packing (H4), fused AdamW (H5). Measure everything.
 4. **Phase 4: scheduling.** Calibrate the estimator on T4s, add deadline-aware dispatch and preemption with a real resume path (H6), and balance load across the 2 GPUs.
 5. **Phase 5: hardening.** Offline readiness checks, memory guards (OOM recovery means failing one job, never the service), artifact cleanup, and an end-to-end harness dry run.

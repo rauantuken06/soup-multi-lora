@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass, field
 from typing import Callable
@@ -13,6 +14,8 @@ from src.engine.interfaces import TrainingEngine
 from src.scheduler.estimator import LinearWorkEstimator, WorkEstimator, compute_deadline
 from src.scheduler.scheduler import Scheduler
 from src.workers.gpu_worker import WorkerPool
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -78,7 +81,11 @@ class Services:
         """Load the engine; start workers only if it then reports ready."""
         self.settings.artifacts_dir.mkdir(parents=True, exist_ok=True)
         self.settings.staging_dir.mkdir(parents=True, exist_ok=True)
-        self.engine.start(self.pool.devices)
+        try:
+            self.engine.start(self.pool.devices)
+        except Exception:  # keep serving 503 rather than crashing the process
+            log.exception("engine failed to start; service stays not-ready")
+            return
         if start_workers and self.engine.is_ready():
             self.pool.start()
 

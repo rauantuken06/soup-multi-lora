@@ -102,4 +102,5 @@ def get_stats(request: Request):
         "uptime_s": round(max(0.0, time.time() - svc.started_at), 3),
         **svc.registry.counters(),
         "scheduler": svc.scheduler.stats(),
+        "engine_stats": svc.engine.stats(),
     }
