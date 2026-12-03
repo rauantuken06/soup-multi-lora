@@ -147,22 +147,8 @@ def test_export_matches_peft_layout_and_logits(runtimes, gpu_settings, tmp_path)
     assert diff < 0.05
 
 
-def test_microbatch_split_does_not_change_the_step(runtimes, gpu_settings, tmp_path):
-    rt = runtimes["cuda:0"]
-    job_a = make(4, n=16, bs=16, max_len=256, ex=examples(16, "Q: "))
-    job_b = make(5, n=16, bs=16, max_len=256, ex=examples(16, "Q: "))
-    run(rt, job_a, tmp_path / "big")  # default budget: 1-2 microbatches
-    old = rt.trainer.budget
-    rt.trainer.budget = 64  # forces ~one row per microbatch
-    try:
-        run(rt, job_b, tmp_path / "small")
-    finally:
-        rt.trainer.budget = old
-    a, b = load_tensors(tmp_path / "big"), load_tensors(tmp_path / "small")
-    worst = max((a[k] - b[k]).abs().max().item() for k in a)
-    scale = max(a[k].abs().max().item() for k in a if "lora_B" in k)
-    print(f"\n[microbatch] max|diff|={worst:.3e} max|B|={scale:.3e}")
-    assert worst <= 0.05 * scale
+# Microbatch equivalence lives in test_microbatch_diagnostics.py: the former
+# final-adapter comparison after one AdamW step was sign-sensitive (see there).
 
 
 def test_pause_resume_matches_uninterrupted(runtimes, gpu_settings, tmp_path):

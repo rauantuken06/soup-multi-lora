@@ -29,6 +29,8 @@ import torch
 import torch.nn.functional as F
 
 from src.engine.batching import StepPlan, TrainCursor, accumulate_token_weighted, split_microbatches
+
+# Requires torch >= 2.6 (get_total_norm / clip_grads_with_norm_); soup-cli 0.78.0 requires the same.
 from src.engine.formatting import IGNORE_INDEX, EncodedExample
 from src.engine.lora import LoraAdapter, LoraHost
 
@@ -104,39 +106,73 @@ def collate(rows: list[EncodedExample], pad_id: int, device: torch.device):
     return ids.to(device, non_blocking=True), att.to(device, non_blocking=True), lab.to(device, non_blocking=True)
 
 
+@dataclass
+class StepGradients:
+    """Result of accumulating one logical step (grads left unscaled in ``p.grad``)."""
+
+    loss_sum: torch.Tensor  # sum of token CE over the step (device scalar)
+    n_targets: int  # supervised tokens in the whole logical step
+    norm: torch.Tensor  # total L2 norm of the unscaled, unclipped gradients
+    n_microbatches: int
+
+
 class Trainer:
-    def __init__(self, host: LoraHost, device: torch.device, pad_id: int, micro_token_budget: int) -> None:
+    def __init__(
+        self,
+        host: LoraHost,
+        device: torch.device,
+        pad_id: int,
+        micro_token_budget: int,
+        amp: bool = True,
+    ) -> None:
         self.host = host
         self.device = device
         self.pad_id = pad_id
         self.budget = micro_token_budget
+        self.amp = amp  # production: always True (fp16 autocast). False = fp32 control for diagnostics.
 
     def _ce_sum(self, rows: list[EncodedExample]) -> torch.Tensor:
         ids, att, lab = collate(rows, self.pad_id, self.device)
-        with torch.autocast("cuda", dtype=torch.float16):
+        with torch.autocast("cuda", dtype=torch.float16, enabled=self.amp):
             logits = self.host.model(input_ids=ids, attention_mask=att, use_cache=False).logits
         shift_labels = lab[:, 1:]
         mask = shift_labels != IGNORE_INDEX
         selected = logits[:, :-1][mask].float()
         return F.cross_entropy(selected, shift_labels[mask], reduction="sum")
 
-    def _one_step(self, st: JobTrainState, cfg: OptimConfig, indices: list[int]) -> float:
+    def microbatches(self, st: JobTrainState, indices: list[int], budget: Optional[int] = None) -> list[list[EncodedExample]]:
         rows = [st.encoded[i] for i in indices]
-        groups = [[rows[i] for i in g] for g in split_microbatches([r.length for r in rows], self.budget)]
+        split = split_microbatches([r.length for r in rows], budget or self.budget)
+        return [[rows[i] for i in g] for g in split]
+
+    def accumulate_gradients(
+        self, st: JobTrainState, indices: list[int], budget: Optional[int] = None
+    ) -> StepGradients:
+        """Forward/backward every microbatch of one logical step at ``st.loss_scale``.
+
+        Leaves the *unscaled, unclipped* gradient of the step's token-mean loss in
+        each adapter parameter's ``.grad``. The adapter must be attached.
+        """
+        groups = self.microbatches(st, indices, budget)
+        params = st.adapter.parameters()
+        st.optimizer.zero_grad(set_to_none=True)
+        scale = st.loss_scale
+        total, n_step = accumulate_token_weighted(
+            groups,
+            targets_of=lambda g: sum(r.n_targets for r in g),
+            forward_sum=self._ce_sum,
+            backward=lambda s, w: (s * (w * scale)).backward(),
+        )
+        grads = [p.grad for p in params if p.grad is not None]
+        torch._foreach_mul_(grads, 1.0 / scale)
+        norm = torch.nn.utils.get_total_norm(grads, foreach=True)
+        return StepGradients(loss_sum=total.detach(), n_targets=n_step, norm=norm, n_microbatches=len(groups))
+
+    def _one_step(self, st: JobTrainState, cfg: OptimConfig, indices: list[int]) -> float:
         params = st.adapter.parameters()
         while True:
-            st.optimizer.zero_grad(set_to_none=True)
-            scale = st.loss_scale
-            total, n_step = accumulate_token_weighted(
-                groups,
-                targets_of=lambda g: sum(r.n_targets for r in g),
-                forward_sum=self._ce_sum,
-                backward=lambda s, w: (s * (w * scale)).backward(),
-            )
-            grads = [p.grad for p in params if p.grad is not None]
-            torch._foreach_mul_(grads, 1.0 / scale)
-            norm = torch.nn.utils.clip_grad_norm_(params, cfg.max_grad_norm, foreach=True)
-            loss_val, norm_val = torch.stack([total.detach() / n_step, norm.float()]).tolist()
+            g = self.accumulate_gradients(st, indices)
+            loss_val, norm_val = torch.stack([g.loss_sum / g.n_targets, g.norm.float()]).tolist()
             if not math.isfinite(loss_val):
                 raise NonFiniteLossError(f"non-finite loss at step {st.cursor.done_steps + 1}")
             if math.isfinite(norm_val):
@@ -144,9 +180,11 @@ class Trainer:
             # Gradient overflow under loss scaling: retry this step at a lower scale.
             st.overflow_retries += 1
             st.good_steps = 0
-            st.loss_scale = scale * 0.5
+            st.loss_scale *= 0.5
             if st.loss_scale < cfg.min_loss_scale:
                 raise GradientOverflowError(f"gradients overflow at minimum loss scale (step {st.cursor.done_steps + 1})")
+        # Same as clip_grad_norm_(params, max_norm): it computes this norm, then scales.
+        torch.nn.utils.clip_grads_with_norm_(params, cfg.max_grad_norm, g.norm, foreach=True)
         st.optimizer.step()
         st.optimizer.zero_grad(set_to_none=True)
         st.good_steps += 1
