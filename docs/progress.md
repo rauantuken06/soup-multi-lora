@@ -10,7 +10,7 @@ Status: **complete (CPU-only)**, merged to `main` through PR #1.
 
 ## Phase 2: Single-LoRA GPU engine (2026-12-03), branch `feat/single-lora-engine`
 
-Status: **implemented, CPU-validated only. Not yet run on Kaggle.**
+Status: **implemented; Kaggle results are in the "GPU validation" section below.**
 
 Implemented:
 - A persistent frozen FP16 Qwen3-0.6B per GPU with an explicit device, SDPA attention, warmup before readiness, and a base-weight fingerprint.
@@ -32,4 +32,85 @@ Not verified (needs Kaggle T4 x2):
 - That PEFT can load the exports, PEFT-vs-training logits agreement, and the quality delta versus the `soup train` reference.
 - Pause/resume equivalence and cross-GPU isolation under concurrency.
 
-Next: run `notebooks/phase2_smoke.ipynb` on Kaggle and record the measured numbers here (and in `docs/hypotheses.md` where they apply), then open the Phase 2 PR.
+Merged to `main` through PR #2 (CPU-validated at the time).
+
+## Phase 2 GPU validation (2026-12-03), branch `test/single-lora-gpu-validation`
+
+Status: **GPU validation complete.** The smoke test passed, and after the microbatch test was redesigned the full GPU regression suite passed on Kaggle (10/10, see "Final full GPU regression" below). The official full harness (`run_stand.sh`) has **not** been run, and no competition score exists.
+
+### Environment (measured on Kaggle)
+2 x Tesla T4, PyTorch 2.11.0+cu130, CUDA 13.0.
+
+### Confirmed smoke-test behavior (`notebooks/phase2_smoke.ipynb`)
+- Startup to `/v1/stats` 200 took 46.3 s on the first observed run and 34 s on the second (limit 300 s). Cache conditions may have differed between the runs.
+- All 4 jobs finished `done` with correct step counts. Both GPUs trained two jobs each. There were 2 fp16 overflow retries on cuda:1, and all 55 optimizer steps were applied.
+
+| Job | Steps | Training loss (last step) | Service seconds |
+|---|---:|---:|---:|
+| p2-a | 8/8 | 1.59722269 | 4.40651226 |
+| p2-b | 20/20 | 2.78237844 | 3.88622379 |
+| p2-c | 24/24 | 1.42658842 | 17.26645350 |
+| p2-d | 3/3 | 4.50287533 | 5.66302943 |
+
+- All 4 tars contained exactly `adapter_config.json` and `adapter_model.safetensors`, and all 4 adapters were evaluated with PEFT through the harness's `eval_worker`.
+
+| Job | Our val loss | Base loss | Reference (`soup train`) loss | Delta |
+|---|---:|---:|---:|---:|
+| p2-a | 1.1250711229 | 3.1050211104 | 1.1172673150 | +0.00780380794 |
+| p2-b | 2.4143351904 | 3.3875498273 | not measured | |
+| p2-c | 0.8527238509 | 1.8377726065 | 0.8529710706 | −0.00024721972 |
+| p2-d | 2.8991129484 | 3.1378455677 | not measured | |
+
+The mean delta over the 2 compared jobs was +0.00377829411. That is within the harness gates (scenario mean ≤ +0.01, per adapter ≤ +0.10) **on this 2-job smoke test only**. It is not a harness result.
+
+### Confirmed GPU integration behavior (`tests/gpu`, 7 passed / 1 failed, 15 warnings, 43.64 s)
+- PEFT export: max|peft − ours| = 0.00000 and max|peft − base| = 23.49414. `PeftModel.from_pretrained` reproduces the training-time model exactly.
+- Pause/resume: 9 hops, max|straight − resumed| = 0.000e+00.
+- Cross-GPU isolation: max|alone − together| = 0.000e+00.
+- Worst case (batch 16, max_len 1024, r 64, all-linear): cuda:0 took 8.01 s with a 9.43 GiB peak; cuda:1 took 8.10 s with a 9.44 GiB peak.
+- The frozen-base fingerprint was unchanged after training and after an injected failure (both tests passed).
+
+This was the first run, before the redesign. The final run is recorded below.
+
+### Failed in the first run: `test_microbatch_split_does_not_change_the_step`
+Observed: worst = 3.9979961e-4, scale = max|B| = 1.99999966e-4. Training took 0.31 s with one microbatch and 2.56 s with one row per microbatch.
+
+Root cause (confirmed by the Kaggle diagnostics below): the **test criterion** was the problem, not a demonstrated engine bug.
+- Both jobs had identical seed (1234), examples, LoRA config and step plan, so they differed only in identifiers and microbatch split (now asserted explicitly).
+- n = batch_size = 16, so the job is one optimizer step. AdamW's first step moves each element by `lr·g/(|g|+eps)`, which is ≈ ±lr. B starts at 0, so max|B| ≈ lr = 2e-4 (observed 1.99999966e-4).
+- A gradient element that changes sign between the two fp16 runs therefore differs by ≈ 2·lr. The observed 3.998e-4 corresponds to a flip at |g| ≈ 2e-5, against a max |g| of ≈ 6e-2. The tolerance of 0.05·max|B| (1e-5) was below the smallest possible nonzero disagreement. `tests/test_adamw_sensitivity.py` reproduces the observed value from the AdamW formula.
+- At init B = 0, so dL/dA = 0 exactly and A cannot differ on step 1. The difference must come from B.
+
+Change: the test is replaced by `tests/gpu/test_microbatch_diagnostics.py`. Per stage and per LoRA A/B it checks:
+- setup identity;
+- token counts;
+- step loss (relative error < 1e-3);
+- unscaled gradients and clipped gradients (relative Frobenius error < 2e-2);
+- grad norm (< 1e-2);
+- the AdamW update (|Δ| ≤ 2·lr, sign flips in < 1% of elements and only where |g| < 1e-2·max|g|).
+
+It runs both at init and with B ≠ 0, so A's gradients are covered. An **fp32 control** on a synthetic model requires split and unsplit gradients to agree to < 1e-5, and verifies that two deliberately wrong accumulations (mean of microbatch means; a dropped microbatch) exceed the fp16 tolerance, so the checks can catch real bugs. The production trainer was refactored only to expose `accumulate_gradients` (the clip is now `get_total_norm` followed by `clip_grads_with_norm_`, which is what `clip_grad_norm_` does internally) and an `amp` switch for the fp32 control. No accumulation bug was found in the code.
+
+### Final full GPU regression (Kaggle, 2 x Tesla T4, after the trainer refactor)
+- CPU suite: 296 passed.
+- `tests/gpu`: **10 passed**, 15 deprecation warnings, 47.95 s.
+- Training: 16 steps in 2.51 s, loss 4.1181 → 0.2944. The frozen-base fingerprint was unchanged.
+- PEFT export: max|peft − ours| = 0.00000.
+- Pause/resume: 9 hops, max parameter difference 0.0.
+- Cross-GPU isolation: max|alone − together| = 0.0.
+- Worst case (batch 16, max_len 1024, r 64, all-linear): cuda:0 took 7.88 s with a 9.43 GiB peak; cuda:1 took 8.22 s with a 9.44 GiB peak.
+- Microbatch diagnostics (`tests/gpu/test_microbatch_diagnostics.py`): **3/3 passed**.
+
+| Measurement (budget 4096 vs 64) | Max observed | Tolerance |
+|---|---:|---:|
+| Relative step-loss error | 0.0002807842 | 1e-3 |
+| Relative gradient error (unscaled and clipped, per LoRA A/B) | 0.005402219 | 2e-2 |
+| Relative gradient-norm error | 0.0003093475 | 1e-2 |
+| FP32 control, relative error (split vs unsplit) | 2.067259e-7 | 1e-5 |
+
+These results confirm H9 within the tested configurations (see `docs/hypotheses.md`).
+
+### Not yet done
+- Official harness (`run_stand.sh`): not run. No competition score exists, and nothing here is a harness result.
+- Real-engine preemption stays disabled by default (`SOUP_ENGINE_PREEMPTION`). The resume test passed, but enabling preemption in production is a Phase 4 decision.
+- Phase 3 (throughput) has not started.

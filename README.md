@@ -2,7 +2,7 @@
 
 A multi-tenant LoRA fine-tuning service for **Qwen/Qwen3-0.6B** on Kaggle with 2 x T4 GPUs.
 
-**Status: Phase 2 (single-LoRA GPU engine) is implemented and CPU-validated. It has not yet been validated on Kaggle.**
+**Status: Phase 2 (single-LoRA GPU engine) is implemented and GPU-validated on Kaggle 2 x T4 (all CPU and GPU tests pass). The official harness has not been run yet, so no competition score exists.**
 - Each GPU keeps one frozen FP16 base model and trains one job at a time with exact competition semantics.
 - `/v1/stats` returns 200 only when both GPUs have loaded the model and finished a warmup step.
 - On a machine without the GPU stack, the service reports not ready (503).
@@ -49,7 +49,7 @@ Set `SOUP_*` environment variables (see `src/core/config.py`). The main ones:
 - `AGENTS.md`: rules, constraints, conventions, Git workflow, roadmap
 - `docs/requirements.md`: the contract and reference findings
 - `docs/architecture.md`: design, engine, scheduling, limitations
-- `docs/hypotheses.md`: performance hypotheses (all Pending)
+- `docs/hypotheses.md`: performance hypotheses and measured results
 - `docs/progress.md`: phase log, with what is verified and what is not
 
 Third-party code: soup-cli 0.78.0 (Apache-2.0) is used at runtime for formatting and labels.
