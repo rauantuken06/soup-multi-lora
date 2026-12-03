@@ -1,0 +1,21 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+.env
+.env.*
+
+# Runtime data (artifacts, staging) if SOUP_DATA_DIR points inside the repo
+var/
+*.tar
+*.safetensors
+
+# Model caches / notebooks output
+hf_cache/
+.ipynb_checkpoints/
+.vscode/
+.idea/
