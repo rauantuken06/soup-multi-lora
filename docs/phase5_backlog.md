@@ -1,4 +1,25 @@
-# Phase 5 backlog: performance work (planned, not implemented)
+# Phase 5 backlog: performance work
+
+## Status (2026-12-05, branch `feat/phase5-optimization`; CPU-tested only, no GPU or official measurement)
+
+| Item | Status |
+|---|---|
+| Official baseline | Done by the project owner: `stable` 1.1746 (all gates), `experimental` 0 (isolation gate). See `docs/progress.md`. |
+| P0 artifact/storage reliability | Implemented (not in the original list; prompted by the experimental isolation failure). |
+| P0 CUDA startup reliability | Implemented (prompted by the experimental startup failure). |
+| 1. Answer-only logits (H3) | Implemented behind `SOUP_ANSWER_ONLY_LOGITS`; GPU equivalence tests written, not run. |
+| 2. Heterogeneous padding (H4) | Partly: the adaptive share limit rejects follower rows that widen a pass beyond the leader-slowdown bound. No length grouping. |
+| 3. Single-active-job fast path | Implemented behind `SOUP_SINGLE_SEGMENT_FAST_PATH`. |
+| 4. Routing overhead | Not done beyond the fast path (no measurement shows it matters). |
+| 5. Memory estimator calibration | Not done (needs GPU measurements). |
+| 6. Async export | Implemented behind `SOUP_ASYNC_EXPORT`. |
+| 7. Adaptive token budget | Not done (depends on 5). |
+| 8. Fused AdamW (H5) | Not done (needs a GPU equality check first). |
+| New: burst ordering | Implemented behind `SOUP_BATCH_ORDER=deadline_count`. |
+| New: adaptive single/shared execution | Implemented behind `SOUP_SHARE_POLICY=adaptive`. |
+
+The rest of this file is the original plan, kept for its methodology and rollback criteria.
+
 
 **Rule:** no item here changes production behavior until an **official pre-optimization baseline** exists. That means a complete `run_stand.sh` result for `stable` and for the candidate shared profile, from `notebooks/harness_run.ipynb`. Every item is then measured against that baseline on Kaggle 2 x T4 and recorded in `docs/hypotheses.md`. Each item ships behind a setting that is off by default until measured, so rolling back is one environment variable.
 

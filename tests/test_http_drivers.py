@@ -114,8 +114,9 @@ def _http_shim(client):
     return http
 
 
-def test_notebook_smoke_driver_uses_server_ids(tmp_path):
-    drive = _notebook_function(NOTEBOOKS / "phase3_phase4_validation.ipynb", "drive_jobs_http")
+@pytest.mark.parametrize("notebook", ["phase3_phase4_validation.ipynb", "phase5_validation.ipynb"])
+def test_notebook_smoke_driver_uses_server_ids(tmp_path, notebook):
+    drive = _notebook_function(NOTEBOOKS / notebook, "drive_jobs_http")
     with client_for(settings(tmp_path)) as c:
         calls: list[tuple[str, str]] = []
         http = _http_shim(c)
@@ -132,8 +133,9 @@ def test_notebook_smoke_driver_uses_server_ids(tmp_path):
         assert not polled & {"client-0", "client-1", "client-2"}
 
 
-def test_notebook_smoke_driver_fails_fast_on_404():
-    drive = _notebook_function(NOTEBOOKS / "phase3_phase4_validation.ipynb", "drive_jobs_http")
+@pytest.mark.parametrize("notebook", ["phase3_phase4_validation.ipynb", "phase5_validation.ipynb"])
+def test_notebook_smoke_driver_fails_fast_on_404(notebook):
+    drive = _notebook_function(NOTEBOOKS / notebook, "drive_jobs_http")
 
     def http(method, path, body=None, token=None, raw=False, timeout=30):
         if method == "POST":
@@ -151,6 +153,7 @@ def test_notebook_smoke_driver_fails_fast_on_404():
     ("make_phase2_smoke.py", "phase2_smoke.ipynb"),
     ("make_phase3_phase4_validation.py", "phase3_phase4_validation.ipynb"),
     ("make_harness_run.py", "harness_run.ipynb"),
+    ("make_phase5_validation.py", "phase5_validation.ipynb"),
 ])
 def test_generated_notebook_matches_its_generator(tmp_path, generator, notebook):
     shutil.copy(NOTEBOOKS / generator, tmp_path / generator)

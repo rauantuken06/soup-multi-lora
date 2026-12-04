@@ -148,6 +148,53 @@ class Settings:
     # EMA weight for the observed seconds-per-token calibration of the estimator.
     throughput_ema_alpha: float = 0.2
 
+    # ---- Phase 5: reliability ---------------------------------------------------------
+    # Free space (bytes) that must remain on the artifact filesystem after publishing an
+    # archive. Publication fails fast with InsufficientStorage instead of writing a partial file.
+    artifact_reserve_bytes: int = 64 * 2**20
+    # Export (PEFT files + atomic tar + mark_done) on a background writer per worker, so the
+    # GPU thread starts its next pass at once. done still follows publication.
+    async_export: bool = False
+    export_queue_size: int = 4
+    # GPU bring-up: "sequential" initializes one device after the other (CUDA context, load,
+    # warmup) after creating every CUDA context on the startup thread; "parallel" is the
+    # Phase 2-4 behaviour. Bounded retries for failed devices, within the startup deadline.
+    startup_mode: str = "sequential"
+    startup_retries: int = 2
+    startup_retry_backoff_s: float = 2.0
+    startup_deadline_s: float = 240.0
+    # Exit the process (non-zero) when the GPU engine cannot start, so run.sh can restart it
+    # in a fresh process (a CUDA driver error can poison the process's contexts).
+    exit_on_startup_failure: bool = False
+
+    # ---- Phase 5: performance -------------------------------------------------------------
+    # Vocabulary projection only at supervised (shifted) positions; same objective (H3).
+    answer_only_logits: bool = False
+    # A pass with one job uses the plain single-adapter hook (no routing table, no cat).
+    single_segment_fast_path: bool = False
+    # Batch-queue order: "edf" (deadline, then arrival: FIFO for equal deadlines) or
+    # "deadline_count" (Moore-Hodgson style: maximize jobs finishing by their deadline,
+    # shortest first among equal deadlines; hopeless jobs after the feasible ones).
+    batch_order: str = "edf"
+    # Starvation guard for any order: a job queued longer than this goes first (FIFO).
+    max_queue_wait_s: float = 900.0
+    # Shared engine: "greedy" fills every pass up to the token budget (Phase 3); "adaptive"
+    # adds other jobs' rows only while the predicted pass cost stays within
+    # (1 + share_max_leader_slowdown) x the leader's own pass cost, and admits a batch job
+    # into a non-empty pool only if its steps are small (share_max_step_tokens).
+    share_policy: str = "greedy"
+    share_max_leader_slowdown: float = 0.5  # uncalibrated
+    share_max_step_tokens: int = 1024  # uncalibrated; estimated padded tokens per logical step
+    # Fixed cost of one pass in padded-token equivalents (prior; uncalibrated). With
+    # pass_cost_learning it is re-estimated online from measured pass times.
+    pass_overhead_tokens: int = 1024
+    pass_cost_learning: bool = True
+    # A pool job that made no progress for this many passes leads the next pass.
+    starvation_passes: int = 64
+    # Development instrumentation: CUDA-event timings of forward/backward/optimizer phases.
+    # Adds device synchronizations; keep off for official runs.
+    profile_timing: bool = False
+
     @property
     def shared(self) -> bool:
         return self.engine_mode == "shared"
@@ -187,6 +234,20 @@ class Settings:
             errors.append("min_loss_scale must be <= init_loss_scale")
         if not 0.0 < self.throughput_ema_alpha <= 1.0:
             errors.append("throughput_ema_alpha must be in (0, 1]")
+        if self.artifact_reserve_bytes < 0 or self.export_queue_size < 1:
+            errors.append("artifact_reserve_bytes must be >= 0 and export_queue_size >= 1")
+        if self.startup_mode not in STARTUP_MODES:
+            errors.append(f"startup_mode must be one of {STARTUP_MODES}")
+        if self.startup_retries < 0 or self.startup_retry_backoff_s < 0 or self.startup_deadline_s <= 0:
+            errors.append("startup retries/backoff must be >= 0 and startup_deadline_s > 0")
+        if self.batch_order not in BATCH_ORDERS:
+            errors.append(f"batch_order must be one of {BATCH_ORDERS}")
+        if self.share_policy not in SHARE_POLICIES:
+            errors.append(f"share_policy must be one of {SHARE_POLICIES}")
+        if self.share_max_leader_slowdown < 0 or self.share_max_step_tokens < 1 or self.pass_overhead_tokens < 0:
+            errors.append("share_max_leader_slowdown and pass_overhead_tokens must be >= 0, share_max_step_tokens >= 1")
+        if self.max_queue_wait_s <= 0 or self.starvation_passes < 1:
+            errors.append("max_queue_wait_s must be > 0 and starvation_passes >= 1")
         if errors:
             raise ValueError("invalid settings: " + "; ".join(errors))
         return self
@@ -206,6 +267,9 @@ class Settings:
         "micro_token_budget", "shared_overflow_policy", "single_job_fallback", "shared_preemption",
         "engine_preemption", "balance_margin_s", "balance_staleness_s", "memory_safety_margin_bytes",
         "activation_bytes_per_token", "throughput_ema_alpha",
+        "artifact_reserve_bytes", "async_export", "startup_mode", "startup_retries", "answer_only_logits",
+        "single_segment_fast_path", "batch_order", "max_queue_wait_s", "share_policy", "share_max_leader_slowdown",
+        "share_max_step_tokens", "pass_overhead_tokens", "pass_cost_learning", "starvation_passes", "profile_timing",
     )
 
     def public_config(self) -> dict:
@@ -265,11 +329,37 @@ class Settings:
             balance_margin_s=_env_float("SOUP_BALANCE_MARGIN_S", d.balance_margin_s),
             balance_staleness_s=_env_float("SOUP_BALANCE_STALENESS_S", d.balance_staleness_s),
             throughput_ema_alpha=_env_float("SOUP_THROUGHPUT_EMA_ALPHA", d.throughput_ema_alpha),
+            artifact_reserve_bytes=_env_int("SOUP_ARTIFACT_RESERVE_MB", d.artifact_reserve_bytes // 2**20) * 2**20,
+            async_export=_env_bool("SOUP_ASYNC_EXPORT", d.async_export),
+            export_queue_size=_env_int("SOUP_EXPORT_QUEUE_SIZE", d.export_queue_size),
+            startup_mode=_env_str("SOUP_STARTUP_MODE", d.startup_mode),
+            startup_retries=_env_int("SOUP_STARTUP_RETRIES", d.startup_retries),
+            startup_retry_backoff_s=_env_float("SOUP_STARTUP_RETRY_BACKOFF_S", d.startup_retry_backoff_s),
+            startup_deadline_s=_env_float("SOUP_STARTUP_DEADLINE_S", d.startup_deadline_s),
+            exit_on_startup_failure=_env_bool("SOUP_EXIT_ON_STARTUP_FAILURE", d.exit_on_startup_failure),
+            answer_only_logits=_env_bool("SOUP_ANSWER_ONLY_LOGITS", d.answer_only_logits),
+            single_segment_fast_path=_env_bool("SOUP_SINGLE_SEGMENT_FAST_PATH", d.single_segment_fast_path),
+            batch_order=_env_str("SOUP_BATCH_ORDER", d.batch_order),
+            max_queue_wait_s=_env_float("SOUP_MAX_QUEUE_WAIT_S", d.max_queue_wait_s),
+            share_policy=_env_str("SOUP_SHARE_POLICY", d.share_policy),
+            share_max_leader_slowdown=_env_float("SOUP_SHARE_MAX_LEADER_SLOWDOWN", d.share_max_leader_slowdown),
+            share_max_step_tokens=_env_int("SOUP_SHARE_MAX_STEP_TOKENS", d.share_max_step_tokens),
+            pass_overhead_tokens=_env_int("SOUP_PASS_OVERHEAD_TOKENS", d.pass_overhead_tokens),
+            pass_cost_learning=_env_bool("SOUP_PASS_COST_LEARNING", d.pass_cost_learning),
+            starvation_passes=_env_int("SOUP_STARVATION_PASSES", d.starvation_passes),
+            profile_timing=_env_bool("SOUP_PROFILE_TIMING", d.profile_timing),
         ).validate()
 
 
 ENGINE_MODES = ("single", "shared")
 OVERFLOW_POLICIES = ("isolate", "replay")
+STARTUP_MODES = ("sequential", "parallel")
+BATCH_ORDERS = ("edf", "deadline_count")
+SHARE_POLICIES = ("greedy", "adaptive")
+
+# Phase 5 optimizations shared by the optimized candidates (each one also a SOUP_* switch).
+_PHASE5_COMMON: dict[str, object] = {"answer_only_logits": True, "batch_order": "deadline_count",
+                                     "async_export": True}
 
 # Named starting points for GPU experiments. Individual SOUP_* variables still override
 # any value. None of these is measured to be faster than another yet (docs/hypotheses.md).
@@ -283,4 +373,17 @@ PROFILES: dict[str, dict[str, object]] = {
     # Larger pool and tighter balancing. Preemption still needs SOUP_SHARED_PREEMPTION=1.
     "experimental": {"engine_mode": "shared", "max_active_adapters": 4, "fast_extra_slots": 1,
                      "shared_token_budget": 2048, "balance_margin_s": 2.0, "shared_preemption": False},
+    # ---- Phase 5 candidates: NOT validated on GPU or by the official harness yet. ----
+    # The stable single engine plus answer-only logits, deadline-count batch order, async export.
+    "optimized-single": {"engine_mode": "single", **_PHASE5_COMMON},
+    # The experimental shared engine (greedy filling) plus the same optimizations and the
+    # single-job fast path.
+    "optimized-shared": {"engine_mode": "shared", "max_active_adapters": 4, "fast_extra_slots": 1,
+                         "shared_token_budget": 2048, "balance_margin_s": 2.0, "shared_preemption": False,
+                         "single_segment_fast_path": True, **_PHASE5_COMMON},
+    # Shared engine that decides per pass whether sharing pays (cost model) and keeps large
+    # batch jobs out of busy pools, so they run like the single engine.
+    "adaptive-hybrid": {"engine_mode": "shared", "max_active_adapters": 4, "fast_extra_slots": 1,
+                        "shared_token_budget": 2048, "balance_margin_s": 2.0, "shared_preemption": False,
+                        "single_segment_fast_path": True, "share_policy": "adaptive", **_PHASE5_COMMON},
 }

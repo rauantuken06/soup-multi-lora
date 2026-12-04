@@ -103,12 +103,12 @@ def engine_for(cls, runtimes):
     return cls(lambda dev: LoadedRuntime(runtimes[dev]), expected_devices=2, device_count=lambda: 2)
 
 
-def run_workload(runtimes, settings, cls, jobs: list[dict], out: Path, timeout: float = 1800) -> dict:
+def run_workload(runtimes, settings, cls, jobs: list[dict], out: Path, timeout: float = 1800, engine=None) -> dict:
     import torch
 
     for d in runtimes:
         torch.cuda.reset_peak_memory_stats(d)
-    with client_for(settings, engine_for(cls, runtimes)) as c:
+    with client_for(settings, engine if engine is not None else engine_for(cls, runtimes)) as c:
         r = c.get("/v1/stats")
         assert r.status_code == 200, f"service not ready: {r.status_code}"
         plan = [(j["_at"], {k: v for k, v in j.items() if not k.startswith("_")}) for j in jobs]

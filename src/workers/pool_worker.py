@@ -22,11 +22,9 @@ rebuilt, so a valid job never stays ``running`` forever.
 from __future__ import annotations
 
 import logging
-import shutil
 import time
 from typing import Optional, Sequence
 
-from src.adapters.export import package_adapter
 from src.core.config import Settings
 from src.core.jobs import Job, JobStatus, Tier
 from src.engine.interfaces import TrainContext, TrainingEngine
@@ -35,6 +33,11 @@ from src.scheduler.scheduler import Scheduler
 from src.workers.gpu_worker import GpuWorker
 
 log = logging.getLogger(__name__)
+
+
+def shareable(job: Job, settings: Settings) -> bool:
+    """Small enough to share passes: estimated padded tokens per logical step under the threshold."""
+    return 0 < job.est_step_tokens <= settings.share_max_step_tokens
 
 
 class PoolAdmissionView:
@@ -48,8 +51,25 @@ class PoolAdmissionView:
         self.free_slots = max(0, settings.max_active_adapters - self.active)
 
     def has_slot(self, job: Job, pending: Sequence[Job]) -> bool:
+        return self.slot_reason(job, pending) is None
+
+    def slot_reason(self, job: Job, pending: Sequence[Job]) -> Optional[str]:
+        """Why ``job`` cannot join this pool now (``None`` = it can).
+
+        ``slots``: no free slot of its kind. ``not_shareable`` (adaptive sharing only): a
+        batch job joins a non-empty pool only if its own steps and every pool member's
+        steps are small enough to share passes profitably; otherwise it waits for an idle
+        GPU and runs like the single engine. Fast jobs keep the fast extra slot (they lead
+        the passes they join; the share policy protects them from large neighbours).
+        """
         limit = self._s.max_active_adapters + (self._s.fast_extra_slots if job.tier is Tier.FAST else 0)
-        return self.active + len(pending) < limit
+        if self.active + len(pending) >= limit:
+            return "slots"
+        if self._s.share_policy == "adaptive" and job.tier is Tier.BATCH and self.active + len(pending) > 0:
+            members = [*self._session.active_jobs(), *pending]
+            if not all(shareable(j, self._s) for j in (job, *members)):
+                return "not_shareable"
+        return None
 
     def fits(self, job: Job, pending: Sequence[Job]) -> bool:
         return self._session.fits(job, pending)
@@ -65,8 +85,9 @@ class PoolWorker(GpuWorker):
         settings: Settings,
         estimator: WorkEstimator,
         clock=time.perf_counter,
+        store=None,
     ) -> None:
-        super().__init__(worker_id, device, engine, scheduler, settings)
+        super().__init__(worker_id, device, engine, scheduler, settings, store=store, estimator=estimator)
         self._estimator = estimator
         self._clock = clock
         self.session = None
@@ -90,40 +111,8 @@ class PoolWorker(GpuWorker):
         staging.mkdir(parents=True, exist_ok=True)
         return TrainContext(self.worker_id, self.device, staging, job.report_step, lambda: False)
 
-    def _cleanup(self, job: Job) -> None:
-        shutil.rmtree(self._staging_dir(job), ignore_errors=True)
-        self._scheduler.forget(job)
-
-    def _fail(self, job: Job, reason: str) -> None:
-        """Fail one job. Marking it failed comes first; every cleanup step is best effort."""
-        if job.status in (JobStatus.DONE, JobStatus.FAILED):
-            return
-        try:
-            job.mark_failed(reason)
-        except Exception:
-            log.exception("could not mark a job failed on worker %d", self.worker_id)
-        self.jobs_failed += 1
-        drop = getattr(self._engine, "drop_suspended", None)
-        for step in (lambda: self._artifact_path(job).unlink(missing_ok=True),
-                     (lambda: drop(job.id)) if drop is not None else None,
-                     lambda: self._cleanup(job)):
-            if step is None:
-                continue
-            try:
-                step()
-            except Exception:
-                log.exception("cleanup after a failure raised on worker %d", self.worker_id)
-
-    def _finish(self, job: Job) -> None:
-        try:
-            artifact = package_adapter(self._staging_dir(job), self._artifact_path(job))
-            job.mark_done(artifact)
-            self.jobs_completed += 1
-        except Exception as exc:
-            log.exception("packaging failed on worker %d", self.worker_id)
-            self._fail(job, type(exc).__name__)
-            return
-        self._cleanup(job)
+    def _finish(self, job: Job, export=None) -> None:
+        self._completer.complete(job, export)
 
     def _admit(self, session, job: Job) -> None:
         if job.status is not JobStatus.RUNNING:  # the scheduler could not start it
@@ -159,8 +148,9 @@ class PoolWorker(GpuWorker):
         self.passes += rep.passes
         self._estimator.observe(rep.real_tokens, rep.seconds)
         self._in_flight = [*rep.finished, *(job for job, _ in rep.failed)]
+        exports = getattr(rep, "exports", {})
         for job in rep.finished:
-            self._finish(job)
+            self._finish(job, exports.get(job.id))
             self._in_flight.remove(job)
         for job, reason in rep.failed:
             self._fail(job, reason)
@@ -234,4 +224,5 @@ class PoolWorker(GpuWorker):
             "worker_errors": self.worker_errors,
             "preempted": self.preempted,
             "active_jobs": len(self.session) if self.session is not None else 0,
+            "completion": self._completer.stats(),
         }

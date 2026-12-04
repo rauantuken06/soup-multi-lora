@@ -24,13 +24,29 @@ from src.engine.interfaces import (
 )
 
 
-def write_minimal_safetensors(path: Path) -> None:
-    """A valid safetensors file with one tiny F32 tensor, built by hand."""
-    data = struct.pack("<4f", 0.0, 0.0, 0.0, 0.0)
-    header = {"fake.lora_A.weight": {"dtype": "F32", "shape": [2, 2], "data_offsets": [0, len(data)]}}
+def safetensors_bytes(tensors: dict[str, list[int]], metadata: Optional[dict] = None) -> bytes:
+    """A valid safetensors blob of zero-filled F32 tensors (name -> shape), built by hand."""
+    header: dict = {}
+    if metadata is not None:
+        header["__metadata__"] = metadata
+    offset = 0
+    for name, shape in tensors.items():
+        n = 4
+        for d in shape:
+            n *= d
+        header[name] = {"dtype": "F32", "shape": shape, "data_offsets": [offset, offset + n]}
+        offset += n
     raw = json.dumps(header, separators=(",", ":")).encode()
     raw += b" " * ((8 - len(raw) % 8) % 8)
-    path.write_bytes(struct.pack("<Q", len(raw)) + raw + data)
+    return struct.pack("<Q", len(raw)) + raw + bytes(offset)
+
+
+def write_minimal_safetensors(path: Path, r: int = 8, fan: int = 2) -> None:
+    """A structurally complete LoRA safetensors file: one lora_A (r, fan) / lora_B (fan, r) pair."""
+    path.write_bytes(safetensors_bytes(
+        {"base_model.model.fake.lora_A.weight": [r, fan], "base_model.model.fake.lora_B.weight": [fan, r]},
+        metadata={"format": "pt"},
+    ))
 
 
 def write_fake_adapter(out_dir: Path, job: Job) -> None:
@@ -43,7 +59,7 @@ def write_fake_adapter(out_dir: Path, job: Job) -> None:
         "_test_only_fake": True,
     }
     (out_dir / ADAPTER_CONFIG_NAME).write_text(json.dumps(cfg))
-    write_minimal_safetensors(out_dir / ADAPTER_WEIGHTS_NAME)
+    write_minimal_safetensors(out_dir / ADAPTER_WEIGHTS_NAME, r=job.lora.r)
 
 
 class FakeRuntime:

@@ -36,6 +36,10 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         services.start(start_workers=start_workers)
+        if services.startup_failed and settings.exit_on_startup_failure:
+            # Fail the process so run.sh can retry in a fresh one (CUDA errors can be sticky).
+            services.stop()
+            raise RuntimeError("GPU engine failed to start; exiting (SOUP_EXIT_ON_STARTUP_FAILURE=1)")
         try:
             yield
         finally:

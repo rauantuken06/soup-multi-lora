@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 
 class Tier(str, Enum):
@@ -104,6 +104,8 @@ class Job:
         deadline: float,
         est_total_s: float,
         seq: int,
+        est_step_tokens: int = 0,
+        progress_clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if not examples:
             raise ValueError("a job needs at least one example")
@@ -119,6 +121,9 @@ class Job:
         self.deadline = deadline
         self.est_total_s = est_total_s
         self.seq = seq  # global admission order, deterministic tie-breaker
+        # Estimated padded tokens of one logical step (0 = unknown); adaptive admission only.
+        self.est_step_tokens = est_step_tokens
+        self._progress_clock = progress_clock
         self.total_steps = compute_total_steps(len(examples), train.batch_size, train.epochs)
 
         self._lock = threading.Lock()
@@ -132,6 +137,7 @@ class Job:
         self._artifact_path: Optional[Path] = None
         self._error: Optional[str] = None
         self._preemptions = 0
+        self._last_progress: Optional[float] = None  # progress clock at start or last step
 
     # ------------------------------------------------------------------ reads
     @property
@@ -171,6 +177,12 @@ class Job:
         with self._lock:
             return self._preemptions
 
+    def seconds_since_progress(self) -> float:
+        """Time since the job started or last reported a step (0 if it never started)."""
+        with self._lock:
+            last = self._last_progress
+        return 0.0 if last is None else max(0.0, self._progress_clock() - last)
+
     def snapshot(self) -> JobSnapshot:
         with self._lock:
             return JobSnapshot(
@@ -192,6 +204,7 @@ class Job:
         with self._lock:
             self._transition(JobStatus.RUNNING)
             self._worker_id = worker_id
+            self._last_progress = self._progress_clock()
             if self._started_at is None:
                 self._started_at = time.time() if now is None else now
 
@@ -214,6 +227,7 @@ class Job:
             if loss is not None and not math.isfinite(loss):
                 raise ValueError("loss must be finite")
             self._done_steps = done_steps
+            self._last_progress = self._progress_clock()
             if loss is not None:
                 self._loss = float(loss)
 

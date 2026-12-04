@@ -39,6 +39,7 @@ class JobRegistry:
         arrival: float,
         deadline: float,
         est_total_s: float,
+        est_step_tokens: int = 0,
     ) -> Job:
         token = new_token()
         with self._lock:
@@ -58,6 +59,7 @@ class JobRegistry:
                 deadline=deadline,
                 est_total_s=est_total_s,
                 seq=self._seq,
+                est_step_tokens=est_step_tokens,
             )
             self._jobs[job_id] = job
             self._submitted_by_tier[tier.value] += 1
@@ -82,8 +84,11 @@ class JobRegistry:
         }
         steps_done = 0
         preemptions = 0
+        max_stall = 0.0
         for job in jobs:
             snap = job.snapshot()
+            if snap.status is JobStatus.RUNNING:
+                max_stall = max(max_stall, job.seconds_since_progress())
             by_status[snap.status.value] += 1
             by_tier_status[job.tier.value][snap.status.value] += 1
             steps_done += snap.done_steps
@@ -95,4 +100,6 @@ class JobRegistry:
             "submitted_by_tier": {t.value: submitted.get(t.value, 0) for t in Tier},
             "optimizer_steps_done": steps_done,
             "preemptions": preemptions,
+            # Liveness: longest time any running job has gone without a reported step.
+            "running_max_seconds_since_progress": round(max_stall, 3),
         }

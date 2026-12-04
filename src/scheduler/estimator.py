@@ -30,6 +30,15 @@ def approx_tokens(example: Example, max_len: int) -> int:
     return min(max_len, int(chars / CHARS_PER_TOKEN) + TEMPLATE_OVERHEAD_TOKENS)
 
 
+def estimate_step_tokens(examples: Iterable[Example], train: TrainConfig) -> int:
+    """Estimated padded tokens of one logical step: batch rows x the longest example."""
+    examples = tuple(examples)
+    if not examples:
+        return 0
+    longest = max(approx_tokens(e, train.max_len) for e in examples)
+    return min(train.batch_size, len(examples)) * longest
+
+
 class WorkEstimator(Protocol):
     def estimate_total_seconds(self, examples: Iterable[Example], train: TrainConfig) -> float: ...
 

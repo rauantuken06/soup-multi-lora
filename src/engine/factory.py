@@ -28,10 +28,16 @@ def build_production_engine(settings: Settings) -> TrainingEngine:
         log.error("GPU engine unavailable: %s", exc)
         return UnavailableEngine(f"GPU dependencies missing: {exc}")
 
+    from src.engine.gpu_engine import StartupPolicy
+    from src.engine.runtime import init_cuda_device
+
     engine_cls = SharedGpuEngine if settings.shared else GpuTrainingEngine
     log.info("engine mode %s (profile %s)", settings.engine_mode, settings.profile)
     return engine_cls(
         runtime_factory=lambda device: TorchDeviceRuntime(device, settings),
         expected_devices=settings.num_workers,
         device_count=lambda: torch.cuda.device_count() if torch.cuda.is_available() else 0,
+        startup=StartupPolicy(settings.startup_mode, settings.startup_retries, settings.startup_retry_backoff_s,
+                              settings.startup_deadline_s),
+        device_init=init_cuda_device,
     )

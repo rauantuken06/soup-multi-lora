@@ -7,7 +7,10 @@ Dispatch policy (unchanged since Phase 1; docs/architecture.md):
    below the margin: deadline-slack aging) or if ``max_fast_streak`` fast jobs
    were dispatched in a row while batch work was waiting.
 2. Otherwise the fast job with the earliest deadline is dispatched.
-3. Otherwise the batch job with the earliest deadline (i.e. FIFO).
+3. Otherwise the batch job with the earliest deadline (i.e. FIFO), or, with
+   ``batch_order = "deadline_count"`` (Phase 5), the first job of the
+   deadline-count order (``ordering.py``: maximize jobs that meet their deadline;
+   shortest first among equal deadlines; starvation guard ``max_queue_wait_s``).
 Ties: deadline, then arrival, then admission sequence.
 
 Single-engine workers take one job at a time (``next_job``). Shared-engine
@@ -48,6 +51,7 @@ from typing import Callable, Optional, Protocol, Sequence
 from src.core.config import Settings
 from src.core.jobs import Job, JobStatus, Tier
 from src.scheduler.estimator import WorkEstimator
+from src.scheduler.ordering import OrderItem, deadline_count_order
 from src.scheduler.queues import DeadlineQueue
 
 log = logging.getLogger(__name__)
@@ -105,6 +109,7 @@ class Scheduler:
         self._started_at: dict[str, float] = {}
         self._shared_preemptions = 0
         self._resumes = 0
+        self._running: dict[str, Job] = {}  # started and not yet finished/failed/paused
 
     # -------------------------------------------------------------- admission
     def _queue_for(self, job: Job) -> DeadlineQueue:
@@ -121,6 +126,8 @@ class Scheduler:
 
     def requeue(self, job: Job) -> None:
         """Re-admit a job paused at a step boundary (keeps its original key)."""
+        with self._cv:
+            self._running.pop(job.id, None)
         self.submit(job)
 
     # --------------------------------------------------------------- policy
@@ -134,11 +141,28 @@ class Scheduler:
         now = self._clock() if now is None else now
         return job.deadline - now - self._est.estimate_remaining_seconds(job)
 
+    def _work(self, job: Job) -> float:
+        return max(0.0, self._est.estimate_remaining_seconds(job))
+
+    def _batch_order_locked(self, now: float) -> list[Job]:
+        """Batch queue order: EDF (Phase 1) or deadline-count (``ordering.deadline_count_order``)."""
+        if self._s.batch_order != "deadline_count":
+            return self._batch.ordered()
+        jobs = self._batch.ordered()
+        if len(jobs) <= 1:
+            return jobs
+        machines = max(1, self._s.num_workers)
+        # Capacity already promised: running jobs, and queued fast jobs (served first).
+        ahead = sum(self._work(j) for j in self._running.values()) + sum(self._work(j) for j in self._fast.ordered())
+        items = [OrderItem(j, j.deadline, self._work(j), j.arrival, j.seq) for j in jobs]
+        return deadline_count_order(items, now + ahead / machines, machines, now=now,
+                                    max_wait_s=self._s.max_queue_wait_s)
+
     def _policy_order_locked(self, limit: Optional[int] = None) -> list[Job]:
         """Jobs in the order repeated dispatches would take them (no side effects)."""
-        fast, batch = self._fast.ordered(), self._batch.ordered()
-        streak, fi, bi, out = self._fast_streak, 0, 0, []
         now = self._clock()
+        fast, batch = self._fast.ordered(), self._batch_order_locked(now)
+        streak, fi, bi, out = self._fast_streak, 0, 0, []
         while (fi < len(fast) or bi < len(batch)) and (limit is None or len(out) < limit):
             head = batch[bi] if bi < len(batch) else None
             n_fast = len(fast) - fi
@@ -175,6 +199,7 @@ class Scheduler:
         first = job.done_steps == 0 and job.preemptions == 0
         job.start(worker_id, now)
         self._started_at[job.id] = now
+        self._running[job.id] = job
         if first:
             c = self._admission_delay[job.tier.value]
             delay = max(0.0, now - job.arrival)
@@ -270,6 +295,8 @@ class Scheduler:
                     self._cv.notify_all()
                 return picked
             load_s = view.load_s
+            reason_of = getattr(view, "slot_reason", None)
+            behind_large = False  # a batch job that must run alone is waiting: batch jobs may not overtake it
             try:
                 for job in self._policy_order_locked():
                     # Re-check balance before every further pick: a GPU that was idle must
@@ -279,8 +306,15 @@ class Scheduler:
                     ):
                         self._deferrals["balance"] += 1
                         break
-                    if not view.has_slot(job, picked):
-                        self._deferrals["slots"] += 1
+                    if behind_large and job.tier is Tier.BATCH:
+                        self._deferrals["behind_large"] += 1
+                        continue
+                    reason = reason_of(job, picked) if reason_of is not None else (
+                        None if view.has_slot(job, picked) else "slots")
+                    if reason is not None:
+                        self._deferrals[reason] += 1
+                        if reason == "not_shareable":
+                            behind_large = True  # let this pool drain so the large job gets a GPU
                         continue  # only a job with a free slot of its kind may pass
                     if not view.fits(job, picked):
                         self._deferrals["memory"] += 1
@@ -302,8 +336,16 @@ class Scheduler:
             self._snapshot_locked(worker_id, view, self._clock())
 
     def pool_order(self, jobs: Sequence[Job]) -> list[str]:
-        """Within-GPU priority: least estimated slack first; fast, then admission order on ties."""
+        """Within-GPU priority.
+
+        ``edf`` (Phase 4): least estimated slack first; fast, then admission order on ties.
+        ``deadline_count``: the pool's jobs share one GPU, so the deadline-count order with
+        one machine (EDF until a deadline would be missed; shortest first on equal deadlines).
+        """
         now = self._clock()
+        if self._s.batch_order == "deadline_count":
+            items = [OrderItem(j.id, j.deadline, self._work(j), j.arrival, j.seq) for j in jobs]
+            return deadline_count_order(items, now, 1)
         return [j.id for j in sorted(jobs, key=lambda j: (self.slack(j, now), j.tier is not Tier.FAST, j.seq))]
 
     # ------------------------------------------------------------- preemption
@@ -340,6 +382,7 @@ class Scheduler:
         """Drop per-job bookkeeping of a finished or failed job."""
         with self._cv:
             self._started_at.pop(job.id, None)
+            self._running.pop(job.id, None)
 
     # ------------------------------------------------------------ lifecycle
     def close(self) -> None:
@@ -363,6 +406,8 @@ class Scheduler:
                 "deferrals": dict(self._deferrals),
                 "shared_preemptions": self._shared_preemptions,
                 "resumes": self._resumes,
+                "batch_order": self._s.batch_order,
+                "running": len(self._running),
                 "workers": {
                     str(w): {"active": s.active, "load_s": round(s.load_s, 3), "free_slots": s.free_slots}
                     for w, s in sorted(self._workers.items())
