@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from src.core.config import ALLOWED_TARGET_MODULES, PROFILES, Settings
@@ -100,3 +102,22 @@ def test_invalid_configuration_is_rejected_at_startup(monkeypatch, env):
 def test_every_profile_is_valid():
     for name, values in PROFILES.items():
         Settings(profile=name, **values).validate()
+
+
+def test_stats_report_the_effective_profile_configuration(monkeypatch, tmp_path):
+    """The harness notebook checks /v1/stats to verify that the chosen profile is in effect."""
+    from tests.helpers import client_for
+
+    monkeypatch.setenv("SOUP_PROFILE", "experimental")
+    monkeypatch.setenv("SOUP_DATA_DIR", str(tmp_path))
+    s = Settings.from_env()
+    with client_for(s) as c:
+        r = c.get("/v1/stats")
+        assert r.status_code == 200
+        cfg = r.json()["config"]
+    expected = {"profile": "experimental", **PROFILES["experimental"]}
+    for k, v in expected.items():
+        assert cfg[k] == v, k
+    assert cfg["max_active_adapters"] == 4 and cfg["balance_margin_s"] == 2.0
+    assert set(cfg) == set(Settings.PUBLIC_KEYS)
+    assert str(tmp_path) not in json.dumps(cfg) and "model_path" not in cfg and "data_dir" not in cfg

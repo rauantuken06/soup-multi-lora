@@ -199,6 +199,18 @@ class Settings:
     def staging_dir(self) -> Path:
         return self.data_dir / "staging"
 
+    # Knobs reported by /v1/stats so a run can verify its effective configuration.
+    # Scheduling and engine shape only: never paths, tokens or anything job-specific.
+    PUBLIC_KEYS = (
+        "profile", "engine_mode", "num_workers", "max_active_adapters", "fast_extra_slots", "shared_token_budget",
+        "micro_token_budget", "shared_overflow_policy", "single_job_fallback", "shared_preemption",
+        "engine_preemption", "balance_margin_s", "balance_staleness_s", "memory_safety_margin_bytes",
+        "activation_bytes_per_token", "throughput_ema_alpha",
+    )
+
+    def public_config(self) -> dict:
+        return {k: getattr(self, k) for k in self.PUBLIC_KEYS}
+
     def with_overrides(self, **kwargs: object) -> "Settings":
         return replace(self, **kwargs)  # type: ignore[arg-type]
 

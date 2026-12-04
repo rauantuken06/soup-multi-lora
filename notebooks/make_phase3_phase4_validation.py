@@ -258,7 +258,8 @@ run_gpu_tests("s10_scheduler_gpu", ["tests/gpu/test_shared_scheduler_gpu.py"], t
 
 md(r"""
 ## Stage 11: HTTP smoke through `run.sh` with the conservative-shared profile
-11a starts the service, 11b runs a mixed workload over HTTP, and 11c stops it. Tokens stay in `/tmp`, never in `/kaggle/working`.
+11a starts the service, 11b-1 defines the HTTP driver, 11b-2 runs a mixed workload, and 11c stops it.
+Status polls and downloads always use the server-generated `job_id` from `POST /v1/jobs`. The client `job_id` is only a local key. Tokens stay in `/tmp`, never in `/kaggle/working`.
 """)
 
 code(r"""
@@ -289,7 +290,48 @@ else:
 """)
 
 code(r"""
-# Cell 11b: mixed workload over HTTP (batch first, fast arrivals, heterogeneous late arrivals)
+# Cell 11b-1: HTTP job driver (pure function; also exercised by the CPU suite against the real app)
+def drive_jobs_http(http, plan, timeout_s, poll_s=0.25, log=print, now=time.time, sleep=time.sleep):
+    # plan: [(offset_s, body)]. The client job_id is only a local key: the service generates its own
+    # job_id, and every poll and download must use the server id from the POST response.
+    keys = [b["job_id"] for _, b in plan]
+    assert len(set(keys)) == len(keys), "client job_ids must be unique (local correlation keys)"
+    pending = sorted(plan, key=lambda p: p[0])
+    sub, status, last = {}, {}, {}
+    t0 = now(); last_report = t0
+    while len(status) < len(plan):
+        if now() - t0 > timeout_s:
+            raise AssertionError(f"timeout after {timeout_s}s; pending={sorted(set(keys) - set(status))} last={last}")
+        while pending and now() - t0 >= pending[0][0]:
+            _, body = pending.pop(0)
+            c, r = http("POST", "/v1/jobs", body, timeout=60)
+            if c != 200:
+                raise AssertionError(f"POST {body['job_id']}: HTTP {c}: {str(r)[:300]}")
+            if not isinstance(r, dict) or not r.get("job_id") or not r.get("token"):
+                raise AssertionError(f"POST {body['job_id']}: response lacks job_id/token")
+            sub[body["job_id"]] = {"job_id": r["job_id"], "token": r["token"], "t": now()}
+            log(f"submitted {body['job_id']} -> server id {r['job_id'][:8]}... ({len(sub)}/{len(plan)})")
+        for key, s in sub.items():
+            if key in status:
+                continue
+            c, st = http("GET", f"/v1/jobs/{s['job_id']}", token=s["token"])
+            if c != 200 or not isinstance(st, dict) or "status" not in st:
+                raise AssertionError(f"status of {key} (server id {s['job_id'][:8]}...): HTTP {c}")
+            last[key] = st["status"]
+            if st["status"] in ("done", "failed"):
+                status[key] = {**st, "service_s": round(now() - s["t"], 2)}
+                log(f"{key}: {st['status']} {st['done_steps']}/{st['total_steps']} loss={st['loss']} "
+                    f"({len(status)}/{len(plan)} finished)")
+        if now() - last_report >= 10:
+            log(f"progress: {len(sub)}/{len(plan)} submitted, {len(status)} finished, states={last}")
+            last_report = now()
+        if len(status) < len(plan):
+            sleep(poll_s)
+    return sub, status
+""")
+
+code(r"""
+# Cell 11b-2: mixed workload over HTTP (batch first, fast arrivals, heterogeneous late arrivals; bounded: 1500 s)
 import io, tarfile
 assert service_up(), "start the service first (cell 11a)"
 ALL = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
@@ -306,47 +348,44 @@ plan = [(0.0, smoke_job(1, "batch", 64, 4, 16, ALL, 512, 2)), (0.0, smoke_job(2,
         (3.0, smoke_job(4, "fast", 16, 4, 8, ["q_proj", "v_proj"], 256)),
         (4.0, smoke_job(5, "fast", 33, 16, 4, ["q_proj", "v_proj"], 128)),       # remainder step
         (6.0, smoke_job(6, "batch", 24, 8, 64, ALL, 1024)), (6.0, smoke_job(7, "batch", 20, 1, 32, ALL[:4], 512))]
-sub, status, t0 = {}, {}, time.time()
-c404 = http("GET", "/v1/jobs/smoke1", token="0" * 32)[0]
-while (len(sub) < len(plan) or len(status) < len(plan)) and time.time() - t0 < 1500:
-    for at, body in plan:
-        if body["job_id"] not in sub and time.time() - t0 >= at:
-            c, r = http("POST", "/v1/jobs", body, timeout=60)
-            assert c == 200, (c, r)
-            sub[body["job_id"]] = {**r, "t": time.time()}
-            assert http("GET", f"/v1/jobs/{r['job_id']}/adapter", token=r["token"], raw=True)[0] in (200, 409)
-    for jid, s in sub.items():
-        if jid not in status:
-            c, st = http("GET", f"/v1/jobs/{jid}", token=s["token"])
-            if c == 200 and st["status"] in ("done", "failed"):
-                status[jid] = {**st, "service_s": round(time.time() - s["t"], 2)}
-                log(f"{jid}: {st['status']} {st['done_steps']}/{st['total_steps']} loss={st['loss']}")
-    time.sleep(0.25)
-assert len(status) == len(plan), f"timeout: {set(sub) - set(status)}"
+STATS_BEFORE = http("GET", "/v1/stats")[1]   # counters are cumulative since service start: keep a baseline
+t0 = time.time()
+sub, status = drive_jobs_http(http, plan, timeout_s=1500, log=log)
+wall = time.time() - t0
 members = {}
 for at, body in plan:
-    st = status[body["job_id"]]
+    key, s = body["job_id"], sub[body["job_id"]]
+    st = status[key]
     n, bs, ep = len(body["examples"]), body["train"]["batch_size"], body["train"]["epochs"]
-    assert st["status"] == "done", st
-    assert st["done_steps"] == st["total_steps"] == math.ceil(n / bs) * ep
-    assert st["loss"] is not None and math.isfinite(st["loss"])
-    c, data = http("GET", f"/v1/jobs/{body['job_id']}/adapter", token=sub[body["job_id"]]["token"], raw=True, timeout=120)
-    assert c == 200, c
+    assert st["status"] == "done", (key, st)
+    assert st["done_steps"] == st["total_steps"] == math.ceil(n / bs) * ep, (key, st)
+    assert st["loss"] is not None and math.isfinite(st["loss"]), (key, st)
+    c, data = http("GET", f"/v1/jobs/{s['job_id']}/adapter", token=s["token"], raw=True, timeout=120)
+    assert c == 200, (key, c)
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tf:
         ms = tf.getmembers()
-        members[body["job_id"]] = sorted(m.name for m in ms)
-        assert members[body["job_id"]] == ["adapter_config.json", "adapter_model.safetensors"] and all(m.isreg() for m in ms)
+        members[key] = sorted(m.name for m in ms)
+        assert members[key] == ["adapter_config.json", "adapter_model.safetensors"] and all(m.isreg() for m in ms)
+# API contract probes: wrong token and unknown id give the same 404; the client id is not a server id.
+first = sub["smoke1"]
+assert http("GET", f"/v1/jobs/{first['job_id']}", token="0" * 32)[0] == 404
+assert http("GET", "/v1/jobs/smoke1", token=first["token"])[0] == 404
 STATS = http("GET", "/v1/stats")[1]
 text = json.dumps(STATS)
 assert all(s["token"] not in text for s in sub.values()), "stats leaked a token"
-assert c404 == 404 and http("GET", "/v1/jobs/smoke1", token="0" * 32)[0] == 404
 shared = STATS["engine_stats"].get("shared", {})
-save_stage("s11_http_smoke", {"wall_s": round(time.time() - t0, 1), "status": status, "members": members,
+def delta(after, before, key):
+    return {d: (s.get(key, 0) or 0) - ((before.get("engine_stats", {}).get("shared", {}).get(d, {}) or {}).get(key, 0) or 0)
+            for d, s in after.items()}
+save_stage("s11_http_smoke", {"wall_s": round(wall, 1), "status": status, "members": members,
+                              "steps_total": sum(st["done_steps"] for st in status.values()),
+                              "this_run": {k: delta(shared, STATS_BEFORE, k)
+                                           for k in ("backward_passes", "multi_job_passes", "logical_steps", "exports")},
+                              "cumulative_note": "shared/workers/scheduler below are cumulative since service start",
                               "shared": shared, "workers": STATS.get("workers_stats"), "scheduler": STATS.get("scheduler"),
                               "devices": STATS["engine_stats"].get("devices")})
-assert sum(s.get("multi_job_passes", 0) for s in shared.values()) > 0, "no shared passes happened"
-print(json.dumps({d: {k: s.get(k) for k in ("backward_passes", "multi_job_passes", "mean_jobs_per_pass",
-                                            "padding_ratio", "oom_events", "overflow_events")} for d, s in shared.items()}, indent=1))
+assert sum(delta(shared, STATS_BEFORE, "multi_job_passes").values()) > 0, "no shared passes happened in this run"
+print(json.dumps({"this_run": load_state()["s11_http_smoke"]["this_run"]}, indent=1))
 """)
 
 code(r"""

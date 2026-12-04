@@ -91,20 +91,20 @@ A gate is **met** only with the evidence named. "CPU" gates are met now; "GPU" g
 
 | # | Gate | Evidence | Status |
 |---|---|---|---|
-| 1 | CPU suite green, no test removed/skipped/weakened | `python -m pytest`: 481 passed, 27 GPU deselected (not counted) | Met (CPU) |
+| 1 | CPU suite green, no test removed/skipped/weakened | `python -m pytest`: 481 passed, 27 GPU deselected (not counted) | Met (CPU): 482 at the tested commit, 492 after finalization |
 | 2 | Exact per-job math in the shared core (normalization, accumulation, remainders, epochs, every row once per step) | `tests/test_shared_core.py` exact `Fraction` reference | Met (CPU) |
 | 3 | Fault isolation: overflow, NaN, OOM, unexpected error, commit failure affect only the owning job | `tests/test_shared_core.py`, `tests/test_shared_service.py` | Met (CPU) |
-| 4 | Phase 2 path unchanged and still default | `stable` profile, `GpuWorker`, Phase 2 tests; notebook stage 5 | Met (CPU); GPU pending |
-| 5 | Lone job in shared engine matches Phase 2 trainer | `test_single_job_in_shared_engine_matches_phase2_trainer` (stage 6/8) | GPU pending |
-| 6 | Shared-pass gradients equal per-job reference (fp32 control) and beside neighbours (fp16) | `test_shared_math.py`, `test_step_gradients_beside_heterogeneous_neighbours_match_alone` | GPU pending |
-| 7 | Same-GPU isolation: garbage neighbour < 0.03, canary learned only by its job, non-finite neighbour harmless | stage 7 | GPU pending |
-| 8 | Overflow isolation, memory estimate ≥ measured peak, OOM recovery | stage 9 | GPU pending |
-| 9 | PEFT loads a shared export; tar has exactly the two files | `test_peft_loads_a_shared_engine_export`, stages 10/11 | GPU pending |
-| 10 | Dynamic scheduling on 2 GPUs: both used, shared passes happen, fast before long batch | stage 10 | GPU pending |
-| 11 | HTTP smoke via `run.sh` with `conservative-shared` | stage 11 | GPU pending |
-| 12 | Quality: val-loss delta vs single engine < 0.1 per job on all comparison workloads | stage 12 | GPU pending |
-| 13 | Full `tests/gpu` green | stage 13 | GPU pending |
-| 14 | Default profile switched to a shared profile | Only after gates 4–13 and a measured gain in stage 12 (H10/H11) | Not done (by design) |
+| 4 | Phase 2 path unchanged and still default | `stable` profile, `GpuWorker`, Phase 2 tests; notebook stage 5 | Met on GPU (Kaggle, `7602b6a` + test-only fixes): stage 5, 10 passed |
+| 5 | Lone job in shared engine matches Phase 2 trainer | `test_single_job_in_shared_engine_matches_phase2_trainer` (stage 6/8) | Met on GPU (Kaggle, `7602b6a` + test-only fixes): adapter diff 0 |
+| 6 | Shared-pass gradients equal per-job reference (fp32 control) and beside neighbours (fp16) | `test_shared_math.py`, `test_step_gradients_beside_heterogeneous_neighbours_match_alone` | Met on GPU (Kaggle, `7602b6a` + test-only fixes): FP32 ≈ 2.064e-7; fp16 B rel 5.0e-3 |
+| 7 | Same-GPU isolation: garbage neighbour < 0.03, canary learned only by its job, non-finite neighbour harmless | stage 7 | Met on GPU (Kaggle, `7602b6a` + test-only fixes): garbage −0.001809; canary 6.8011→1.1800; neighbour diff ≈ 0.0003; non-finite 0 |
+| 8 | Overflow isolation, memory estimate ≥ measured peak, OOM recovery | stage 9 | Met on GPU (Kaggle, `7602b6a` + test-only fixes): overflow neighbour diff 0; estimate with margin ≥ peak reserved 10.88 GiB (without margin 10.63 GiB: below reserved); 3 OOMs recovered |
+| 9 | PEFT loads a shared export; tar has exactly the two files | `test_peft_loads_a_shared_engine_export`, stages 10/11 | Met on GPU (Kaggle, `7602b6a` + test-only fixes): PEFT diff 0; 7/7 and 10/10 valid archives |
+| 10 | Dynamic scheduling on 2 GPUs: both used, shared passes happen, fast before long batch | stage 10 | Met on GPU (Kaggle, `7602b6a` + test-only fixes): 10/10 jobs, 5 per GPU, fast done at 4.5–4.9 s |
+| 11 | HTTP smoke via `run.sh` with `conservative-shared` | stage 11 | Met on GPU (Kaggle, `7602b6a` + test-only fixes): 7/7 jobs, 94/94 steps, ready 12.1 s (cached model) |
+| 12 | Quality: val-loss delta vs single engine < 0.1 per job on all comparison workloads | stage 12 | Met on GPU (Kaggle, `7602b6a` + test-only fixes) locally: max |delta| 0.062 (< 0.1). Official quality gate not yet run |
+| 13 | Full `tests/gpu` green | stage 13 | Met on GPU (Kaggle, `7602b6a` + test-only fixes): 27 passed, 329.32 s |
+| 14 | Default profile switched to a shared profile | Only after gates 4–13 and a measured gain in stage 12 (H10/H11) | Not done: waits for the official baseline (`notebooks/harness_run.ipynb`) |
 
 ## Review findings (four independent passes)
 
@@ -132,3 +132,10 @@ No P0 issue was found in any pass. Findings and their dispositions:
 **D. Performance.** The base runs once per pass for all jobs; one host sync per pass and per commit; admission never blocks a busy pool.
 - Recommended after Kaggle validation: make `conservative-shared` the default; try 4–8 slots for tiny/burst-like workloads (memory model is the real limit).
 - Deferred to Phase 5: asynchronous export/packaging off the GPU thread; remove the fp32 round-trip cast in LoRA hooks under autocast and the `torch.cat` in routed hooks; create B directly on device; answer-only logits / chunked CE (H3); grouped LoRA matmuls or CUDA graphs for per-segment launch overhead; fused multi-job AdamW (H5); tokenization off the worker thread; pinned-memory collate; packing (H4); the GIL question (H7).
+
+## Finalization after GPU validation (2026-12-04)
+
+- All 14 stages passed on Kaggle at `7602b6a` with local test-only fixes. Two test components polled with client `job_id`s. They are now fixed and covered by `tests/test_http_drivers.py`. Details in `docs/progress.md`.
+- The measured "shared-4" comparison mode differed from the `experimental` profile in `balance_margin_s` (5.0 instead of 2.0). The comparison modes now apply each profile's full values from `PROFILES`.
+- `/v1/stats` reports the effective non-sensitive configuration (`config`), so runs can verify their profile live.
+- Next: the official baseline (`notebooks/harness_run.ipynb`), then Phase 5 (`docs/phase5_backlog.md`).

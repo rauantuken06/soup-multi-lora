@@ -18,7 +18,8 @@ import time
 import pytest
 
 from src.engine.shared_engine import SharedGpuEngine
-from tests.helpers import auth, client_for
+from tests.helpers import client_for
+from tests.http_driver import Submitted, download_adapter, get_status
 
 pytestmark = pytest.mark.gpu
 
@@ -63,13 +64,20 @@ def job_body(i, tier, n, bs, r=8, targets=("q_proj", "v_proj"), epochs=1, max_le
     }
 
 
-def wait_done(c, jobs, timeout=600):
+def submitted(name: str, response) -> Submitted:
+    """POST response -> handle that polls with the server-generated job_id."""
+    assert response.status_code == 200, f"POST {name}: {response.status_code} {response.text[:300]}"
+    data = response.json()
+    return Submitted(key=name, job_id=data["job_id"], token=data["token"], t_submit=time.time())
+
+
+def wait_done(c, jobs: dict[str, Submitted], timeout=600):
     end, done = time.time() + timeout, {}
     while time.time() < end and len(done) < len(jobs):
         for name, j in jobs.items():
             if name in done:
                 continue
-            st = c.get(f"/v1/jobs/{j['job_id']}", headers=auth(j["token"])).json()
+            st = get_status(c, j)  # checks the HTTP status before reading fields
             if st["status"] in ("done", "failed"):
                 done[name] = {**st, "t": time.time()}
         time.sleep(0.1)
@@ -77,10 +85,8 @@ def wait_done(c, jobs, timeout=600):
     return done
 
 
-def check_tar(c, j):
-    r = c.get(f"/v1/jobs/{j['job_id']}/adapter", headers=auth(j["token"]))
-    assert r.status_code == 200
-    with tarfile.open(fileobj=io.BytesIO(r.content), mode="r:") as tf:
+def check_tar(c, j: Submitted):
+    with tarfile.open(fileobj=io.BytesIO(download_adapter(c, j)), mode="r:") as tf:
         ms = tf.getmembers()
         assert sorted(m.name for m in ms) == ["adapter_config.json", "adapter_model.safetensors"]
         assert all(m.isreg() for m in ms)
@@ -96,17 +102,14 @@ def test_dynamic_mixed_workload_on_two_gpus(runtimes, gpu_settings, tmp_path):
         jobs = {}
         t0 = time.time()
         for i in range(4):  # long batch work first
-            r = c.post("/v1/jobs", json=job_body(i, "batch", n=48, bs=2, epochs=2))
-            assert r.status_code == 200
-            jobs[f"b{i}"] = r.json()
+            jobs[f"b{i}"] = submitted(f"b{i}", c.post("/v1/jobs", json=job_body(i, "batch", n=48, bs=2, epochs=2)))
         time.sleep(3.0)  # batch work is running on both GPUs
         for i in range(4, 7):  # fast arrivals during batch training
-            jobs[f"f{i}"] = c.post("/v1/jobs", json=job_body(i, "fast", n=8, bs=4)).json()
+            jobs[f"f{i}"] = submitted(f"f{i}", c.post("/v1/jobs", json=job_body(i, "fast", n=8, bs=4)))
             time.sleep(0.5)
         for i in range(7, 10):  # heterogeneous late arrivals (continuous admission)
-            jobs[f"h{i}"] = c.post("/v1/jobs", json=job_body(i, "batch", n=12, bs=8, r=32,
-                                                              targets=("q_proj", "k_proj", "v_proj", "o_proj"),
-                                                              max_len=512)).json()
+            jobs[f"h{i}"] = submitted(f"h{i}", c.post("/v1/jobs", json=job_body(
+                i, "batch", n=12, bs=8, r=32, targets=("q_proj", "k_proj", "v_proj", "o_proj"), max_len=512)))
         done = wait_done(c, jobs)
         for name, st in done.items():
             assert st["status"] == "done" and st["done_steps"] == st["total_steps"], name
@@ -136,7 +139,7 @@ def test_memory_pressure_admission_runs_jobs_alone(runtimes, gpu_settings, tmp_p
     # An activation estimate so large that no second adapter ever fits: single-adapter path only.
     engine = engine_for(runtimes, activation_bytes_per_token=2**30)
     with client_for(settings, engine) as c:
-        jobs = {f"m{i}": c.post("/v1/jobs", json=job_body(i, "batch", n=8, bs=4)).json() for i in range(4)}
+        jobs = {f"m{i}": submitted(f"m{i}", c.post("/v1/jobs", json=job_body(i, "batch", n=8, bs=4))) for i in range(4)}
         done = wait_done(c, jobs, timeout=300)
         assert all(st["status"] == "done" for st in done.values())
         stats = c.get("/v1/stats").json()

@@ -30,12 +30,14 @@ from pathlib import Path
 
 import pytest
 
+from src.core.config import PROFILES
 from src.core.jobs import Example
 from src.engine.gpu_engine import GpuTrainingEngine
 from src.engine.shared_engine import SharedGpuEngine
 from tests.gpu.test_shared_engine import eval_loss
 from tests.gpu.test_shared_scheduler_gpu import LoadedRuntime
-from tests.helpers import auth, client_for
+from tests.helpers import client_for
+from tests.http_driver import download_adapter, drive_jobs
 
 pytestmark = pytest.mark.gpu
 
@@ -43,13 +45,13 @@ ALL = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_pro
 ATTN = ["q_proj", "k_proj", "v_proj", "o_proj"]
 MLP = ["gate_proj", "up_proj", "down_proj"]
 
-# (label, overrides): the configurations compared on identical workloads.
+# (label, overrides): the configurations compared on identical workloads. Each mode applies
+# its profile's full values from PROFILES (``with_overrides(profile=...)`` alone would not):
+# shared-2 = conservative-shared, shared-4 = experimental.
 MODES = [
-    ("single", {"profile": "stable", "engine_mode": "single"}),
-    ("shared-2", {"profile": "conservative-shared", "engine_mode": "shared", "max_active_adapters": 2,
-                  "fast_extra_slots": 1}),
-    ("shared-4", {"profile": "experimental", "engine_mode": "shared", "max_active_adapters": 4,
-                  "fast_extra_slots": 1}),
+    ("single", {"profile": "stable", **PROFILES["stable"]}),
+    ("shared-2", {"profile": "conservative-shared", **PROFILES["conservative-shared"]}),
+    ("shared-4", {"profile": "experimental", **PROFILES["experimental"]}),
 ]
 
 
@@ -107,37 +109,26 @@ def run_workload(runtimes, settings, cls, jobs: list[dict], out: Path, timeout: 
     for d in runtimes:
         torch.cuda.reset_peak_memory_stats(d)
     with client_for(settings, engine_for(cls, runtimes)) as c:
-        assert c.get("/v1/stats").status_code == 200
+        r = c.get("/v1/stats")
+        assert r.status_code == 200, f"service not ready: {r.status_code}"
+        plan = [(j["_at"], {k: v for k, v in j.items() if not k.startswith("_")}) for j in jobs]
         t0 = time.time()
-        sub, pending = {}, sorted(jobs, key=lambda j: j["_at"])
-        status: dict[str, dict] = {}
-        while (pending or len(status) < len(jobs)) and time.time() - t0 < timeout:
-            while pending and time.time() - t0 >= pending[0]["_at"]:
-                j = pending.pop(0)
-                r = c.post("/v1/jobs", json={k: v for k, v in j.items() if not k.startswith("_")})
-                assert r.status_code == 200, r.text
-                sub[j["job_id"]] = {**r.json(), "t": time.time()}
-            for jid, s in sub.items():
-                if jid in status:
-                    continue
-                st = c.get(f"/v1/jobs/{jid}", headers=auth(s["token"])).json()
-                if st["status"] in ("done", "failed"):
-                    status[jid] = {**st, "service_s": round(time.time() - s["t"], 3)}
-            time.sleep(0.05)
+        # Polls and downloads use the server-generated job_id (client ids are local keys only).
+        sub, status = drive_jobs(c, plan, timeout_s=timeout)
         wall = time.time() - t0
-        assert len(status) == len(jobs), f"timeout after {timeout}s"
-        stats = c.get("/v1/stats").json()
+        r = c.get("/v1/stats")
+        assert r.status_code == 200, r.status_code
+        stats = r.json()
         for j in jobs:
             st = status[j["job_id"]]
             n, bs, ep = len(j["examples"]), j["train"]["batch_size"], j["train"]["epochs"]
             assert st["status"] == "done", st
             assert st["done_steps"] == st["total_steps"] == math.ceil(n / bs) * ep
             assert st["loss"] is not None and math.isfinite(st["loss"])
-            r = c.get(f"/v1/jobs/{j['job_id']}/adapter", headers=auth(sub[j["job_id"]]["token"]))
-            assert r.status_code == 200
+            data = download_adapter(c, sub[j["job_id"]])
             d = out / j["job_id"]
             d.mkdir(parents=True, exist_ok=True)
-            with tarfile.open(fileobj=io.BytesIO(r.content), mode="r:") as tf:
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tf:
                 ms = tf.getmembers()
                 assert sorted(m.name for m in ms) == ["adapter_config.json", "adapter_model.safetensors"]
                 for m in ms:

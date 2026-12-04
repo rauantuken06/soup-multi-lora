@@ -102,7 +102,7 @@ Threads are sufficient for **correctness**:
 
 Whether the GIL limits two-GPU **throughput** is H7 (Pending). A process-per-GPU runtime can replace this behind `DeviceRuntime` without API changes.
 
-## Shared multi-LoRA engine (Phase 3; implemented, CPU-tested, GPU-pending)
+## Shared multi-LoRA engine (Phase 3; implemented, CPU-tested, GPU-validated on Kaggle; see docs/progress.md)
 
 Selected by `SOUP_PROFILE=conservative-shared|experimental` (or `SOUP_ENGINE_MODE=shared`). The default profile `stable` keeps the Phase 2 engine. Factory: `SharedGpuEngine` if `settings.shared`, else `GpuTrainingEngine`, and never a fake.
 
@@ -148,7 +148,7 @@ For each dispatch:
 
 **Multi-adapter batching:** `Scheduler.next_jobs(worker_id, max_jobs)` already applies the policy to each pick. Workers currently request one job at a time.
 
-## Pool scheduling (Phase 4; implemented, CPU-tested, GPU-pending)
+## Pool scheduling (Phase 4; implemented, CPU-tested, GPU-validated on Kaggle; see docs/progress.md)
 
 Used when the engine supports sessions (shared profiles); `stable` keeps the Phase 1/2 dispatch above.
 - **Admission order** = the dispatch policy above (urgent batch, fast EDF, batch aging/streak), walked without side effects. A job without a free slot of its kind is skipped. Fast jobs may use `fast_extra_slots` beyond `max_active_adapters`. The walk stops at the first job that does not fit in memory (no overtaking on memory: it goes next to a GPU where it fits).
@@ -156,7 +156,7 @@ Used when the engine supports sessions (shared profiles); `stable` keeps the Pha
 - **Within a pool:** least estimated slack first, so the most urgent job gets the token budget first.
 - **Estimator:** `AdaptiveWorkEstimator` scales remaining-work estimates by an EMA of observed seconds per supervised token. Deadlines keep the prior estimate.
 - **Preemption** (`SOUP_SHARED_PREEMPTION`, off): a non-urgent batch job with the most slack is suspended to CPU at a committed step boundary when a fast job waits, cannot be admitted anywhere, and no GPU is idle. Bounded by per-job budget, minimum quantum and `max_suspended_jobs`. Resume restores adapter, AdamW moments, cursor and loss scale exactly (CPU-tested).
-- **Metrics** (`/v1/stats`): queue depth, admission delay per tier, deferral reasons, preemptions/resumes, per-worker passes/busy/idle, per-GPU pass occupancy, padding ratio, OOM/overflow/fallback counters. Aggregates only: no ids, tokens or text.
+- **Metrics** (`/v1/stats`): queue depth, admission delay per tier, deferral reasons, preemptions/resumes, per-worker passes/busy/idle, per-GPU pass occupancy, padding ratio, OOM/overflow/fallback counters, and the effective non-sensitive configuration (`config`: profile, engine mode, pool and budget knobs). Aggregates only: no ids, tokens, paths or text.
 
 ### Known limitations
 
