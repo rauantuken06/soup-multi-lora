@@ -113,4 +113,21 @@ These results confirm H9 within the tested configurations (see `docs/hypotheses.
 ### Not yet done
 - Official harness (`run_stand.sh`): not run. No competition score exists, and nothing here is a harness result.
 - Real-engine preemption stays disabled by default (`SOUP_ENGINE_PREEMPTION`). The resume test passed, but enabling preemption in production is a Phase 4 decision.
-- Phase 3 (throughput) has not started.
+- Phase 3 and Phase 4: see below.
+
+## Phases 3 and 4: shared multi-LoRA engine and dynamic scheduling (2026-12-04), branch `feat/multi-lora-engine`
+
+Status: **implemented and CPU-tested; GPU-pending.** Nothing in this section has run on a GPU. The default profile stays `stable` (Phase 2 engine) until the Kaggle notebook passes.
+
+Implemented:
+- Shared engine: planner, routing, transactional core, torch backend, routed LoRA hooks, sessions, `SharedGpuEngine`, memory model, profiles and validation.
+- Phase 4: pool admission (slots, fast extra slot, memory, balancing), least-slack pool order, adaptive estimator, `PoolWorker` with continuous admission and recovery, shared preemption (off by default), scheduling metrics.
+- Kaggle notebook `notebooks/phase3_phase4_validation.ipynb` (generator `make_phase3_phase4_validation.py`), 14 stages, plus the controlled comparison `tests/gpu/test_engine_comparison.py`.
+
+CPU-tested (local, no CUDA): **481 passed, 27 GPU tests deselected (not run)**, about 25 s. This includes exact rational-arithmetic tests of the shared core (per-job normalization, accumulation, remainder steps, epochs, overflow under both policies, NaN, OOM, fallback, commit failures, detach/resume, randomized fault injection), the planner and routing, the memory model and config, pool scheduling (24+ scenarios, including a discrete-event two-GPU simulation) and API flows with the real session over an exact fake backend.
+
+GPU-pending (prepared, not run): `tests/gpu/test_shared_math.py` (4), `tests/gpu/test_shared_engine.py` (10), `tests/gpu/test_shared_scheduler_gpu.py` (2), `tests/gpu/test_engine_comparison.py` (1), plus the 10 Phase 2 GPU tests as regression.
+
+Reviewed: four independent review passes (numerical, isolation/concurrency, memory/recovery, performance). Findings and fixes are in `docs/phase3_phase4_plan.md`.
+
+Not yet done: Kaggle validation of everything above; calibration of the memory constant and the estimator; choice of the default profile; official harness run (no score exists).

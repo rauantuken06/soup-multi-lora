@@ -16,20 +16,27 @@ Design:
   concurrent jobs on other GPUs cannot perturb it. (Bit-identical draws to
   PEFT's own init order are not required; the brief fixes the distribution.)
 
-Phase 2 supports exactly one attached adapter per host.
+Phase 2 attaches exactly one adapter per host (``attached``). Phase 3 adds
+``attached_routes``: one hook per targeted module that adds each job's LoRA
+term to that job's contiguous row range of the shared physical batch and passes
+all other rows through unchanged (see ``routing.py``). Only one attachment of
+either kind can exist at a time, and both always detach.
 """
 
 from __future__ import annotations
 
 import math
 from contextlib import contextmanager
-from typing import Iterator
+from typing import Iterator, Mapping
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
 from src.engine.peft_format import TARGET_PARENT, lora_scaling, peft_key
+from src.engine.routing import ModuleRoute, RowRange
+
+_ROUTED = object()  # marker for a routed (multi-adapter) attachment
 
 
 def find_target_modules(model: nn.Module, targets: tuple[str, ...] | list[str]) -> list[tuple[str, nn.Linear]]:
@@ -97,7 +104,7 @@ class LoraHost:
     def __init__(self, model: nn.Module) -> None:
         self.model = model
         self._handles: list = []
-        self._attached: LoraAdapter | None = None
+        self._attached: object | None = None
         self._modules = dict(model.named_modules())
 
     @property
@@ -131,6 +138,55 @@ class LoraHost:
     @contextmanager
     def attached(self, adapter: LoraAdapter) -> Iterator[None]:
         self.attach(adapter)
+        try:
+            yield
+        finally:
+            self.detach()
+
+    # ------------------------------------------------------------ Phase 3: routed
+    @staticmethod
+    def _routed_hook(route: ModuleRoute, pieces: list[tuple[int, int, object]]):
+        total = route.total_rows
+
+        def hook(_module, args, output):
+            x = args[0]
+            if x.shape[0] != total or output.shape[0] != total:
+                raise RuntimeError("routed LoRA expects the physical batch as the first dimension")
+            parts = []
+            for start, end, ab in pieces:
+                out = output[start:end]
+                if ab is None:  # rows of jobs that do not target this module
+                    parts.append(out)
+                else:
+                    a, b, scale = ab
+                    # Same per-row computation as the single-adapter hook.
+                    parts.append(out + F.linear(F.linear(x[start:end].to(a.dtype), a), b) * scale)
+            return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+
+        return hook
+
+    def attach_routes(self, routes: Mapping[str, ModuleRoute], adapters: Mapping[str, LoraAdapter]) -> None:
+        if not self.is_clean:
+            raise RuntimeError("an adapter is already attached")
+        try:
+            for module, route in routes.items():
+                pieces: list[tuple[int, int, object]] = []
+                for p in route.pieces:
+                    if isinstance(p, RowRange):
+                        a, b = adapters[p.key].weights[module]
+                        pieces.append((p.start, p.end, (a, b, adapters[p.key].scale)))
+                    else:
+                        pieces.append((p[0], p[1], None))
+                self._handles.append(self._modules[module].register_forward_hook(self._routed_hook(route, pieces)))
+            self._attached = _ROUTED
+        except BaseException:
+            self.detach()
+            raise
+
+    @contextmanager
+    def attached_routes(self, routes: Mapping[str, ModuleRoute], adapters: Mapping[str, LoraAdapter]) -> Iterator[None]:
+        """Attach several adapters, each to its own row ranges; always detaches."""
+        self.attach_routes(routes, adapters)
         try:
             yield
         finally:

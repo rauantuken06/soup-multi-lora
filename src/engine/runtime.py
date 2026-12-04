@@ -15,12 +15,17 @@ from typing import Optional
 
 import torch
 
+from src.core.config import ALLOWED_TARGET_MODULES as TARGETS
 from src.core.config import Settings
 from src.core.jobs import Example, Job
 from src.engine.formatting import SoupEncoder
 from src.engine.interfaces import ADAPTER_CONFIG_NAME, ADAPTER_WEIGHTS_NAME, TrainContext, TrainOutcome
 from src.engine.lora import LoraAdapter, LoraHost, find_target_modules
+from src.engine.memory import MemoryModel
 from src.engine.peft_format import adapter_config
+from src.engine.shared_backend import TorchSharedBackend
+from src.engine.shared_core import CoreConfig
+from src.engine.shared_session import LossScaleConfig, SharedSession
 from src.engine.trainer import JobTrainState, OptimConfig, Trainer, new_state
 
 log = logging.getLogger(__name__)
@@ -35,6 +40,51 @@ def model_source(settings: Settings) -> str:
     return settings.model_path or settings.model_id
 
 
+def write_peft_adapter(adapter: LoraAdapter, job: Job, model_id: str, out_dir: Path) -> None:
+    """Write exactly adapter_model.safetensors and adapter_config.json (PEFT layout)."""
+    from safetensors.torch import save_file
+
+    tensors = adapter.peft_state_dict()
+    save_file(tensors, str(out_dir / ADAPTER_WEIGHTS_NAME), metadata={"format": "pt"})
+    cfg = adapter_config(job.lora.r, job.lora.alpha, job.lora.targets, model_id)
+    (out_dir / ADAPTER_CONFIG_NAME).write_text(json.dumps(cfg, indent=2))
+
+
+def optim_config(settings: Settings, lr: float) -> OptimConfig:
+    return OptimConfig(
+        lr=lr,
+        init_loss_scale=settings.init_loss_scale,
+        min_loss_scale=settings.min_loss_scale,
+        growth_interval=settings.loss_scale_growth_interval,
+    )
+
+
+class TorchSlotManager:
+    """Creates fresh per-job adapter slots on one device (see ``shared_session.SlotManager``)."""
+
+    def __init__(self, host: LoraHost, backend: TorchSharedBackend, settings: Settings) -> None:
+        self.host = host
+        self.backend = backend
+        self.settings = settings
+
+    def create(self, key: str, job: Job) -> None:
+        # A new adapter for every job, initialized from the job's own generator.
+        modules = find_target_modules(self.host.model, job.lora.targets)
+        with torch.cuda.device(self.backend.device):
+            adapter = LoraAdapter(modules, job.lora.r, job.lora.alpha, job.train.seed, self.backend.device)
+            self.backend.add_slot(key, adapter, optim_config(self.settings, job.train.lr))
+
+    def export(self, key: str, job: Job, out_dir: Path) -> None:
+        write_peft_adapter(self.backend.slots[key].adapter, job, self.settings.model_id, out_dir)
+
+    def suspend(self, key: str):
+        return self.backend.suspend(key)
+
+    def resume(self, key: str, handle) -> None:
+        with torch.cuda.device(self.backend.device):
+            self.backend.resume(key, handle)
+
+
 class TorchDeviceRuntime:
     def __init__(self, device: str, settings: Settings) -> None:
         self.device_name = device
@@ -46,6 +96,8 @@ class TorchDeviceRuntime:
         self._lock = threading.Lock()  # one job at a time per device
         self._stats = {"jobs_trained": 0, "jobs_paused": 0, "overflow_retries": 0, "last_job_peak_bytes": 0}
         self.base_fingerprint_at_load: Optional[float] = None
+        self.pad_id: Optional[int] = None
+        self.base_bytes: Optional[int] = None  # allocated after load + warmup (memory model)
 
     # ----------------------------------------------------------------- startup
     def load(self) -> None:
@@ -71,6 +123,7 @@ class TorchDeviceRuntime:
         pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
         self.host = LoraHost(model)
         self.encoder = SoupEncoder(tok)
+        self.pad_id = pad_id
         self.trainer = Trainer(self.host, self.device, pad_id, self.settings.micro_token_budget)
         self.base_fingerprint_at_load = self.base_fingerprint()
         log.info("loaded %s on %s", src, self.device_name)
@@ -85,18 +138,41 @@ class TorchDeviceRuntime:
         if not self.host.is_clean:
             raise RuntimeError("adapter still attached after warmup")
         del st, adapter
+        if self.settings.shared:
+            self._shared_warmup(encoded)
         torch.cuda.synchronize(self.device)
+        self.base_bytes = int(torch.cuda.memory_allocated(self.device))
         torch.cuda.reset_peak_memory_stats(self.device)
+
+    def _shared_warmup(self, encoded) -> None:
+        """Real shared passes with two throwaway adapters (different ranks and targets)."""
+        assert self.host is not None and self.pad_id is not None
+        from src.engine.batching import StepPlan, TrainCursor
+        from src.engine.shared_core import ProgressState, SharedTrainerCore
+
+        backend = TorchSharedBackend(self.host, self.device, self.pad_id)
+        core = SharedTrainerCore(backend, CoreConfig(token_budget=self.settings.shared_token_budget,
+                                                     min_retry_budget=min(self.settings.min_retry_token_budget,
+                                                                          self.settings.shared_token_budget)))
+        for key, r, targets in (("w0", 4, ["q_proj", "v_proj"]), ("w1", 8, ["v_proj", "down_proj"])):
+            adapter = LoraAdapter(find_target_modules(self.host.model, targets), r, 2 * r, 0, self.device)
+            backend.add_slot(key, adapter, self._optim(1e-4))
+            core.add_job(key, list(encoded), ProgressState(StepPlan(len(encoded), 2, 2, 0), TrainCursor(),
+                                                           self.settings.init_loss_scale), lambda *_: None)
+        for _ in range(20):
+            rep = core.run_pass()
+            if rep.failed:
+                raise RuntimeError(f"shared warmup failed: {rep.failed[0][1]}")
+            for k in rep.finished:
+                core.remove(k)
+            if not len(core):
+                break
+        if len(core) or backend.slots or not self.host.is_clean:
+            raise RuntimeError("shared warmup did not finish cleanly")
 
     # ------------------------------------------------------------------ helpers
     def _optim(self, lr: float) -> OptimConfig:
-        s = self.settings
-        return OptimConfig(
-            lr=lr,
-            init_loss_scale=s.init_loss_scale,
-            min_loss_scale=s.min_loss_scale,
-            growth_interval=s.loss_scale_growth_interval,
-        )
+        return optim_config(self.settings, lr)
 
     @torch.no_grad()
     def base_fingerprint(self) -> float:
@@ -110,9 +186,56 @@ class TorchDeviceRuntime:
     def stats(self) -> dict:
         out = dict(self._stats)
         if self.device.type == "cuda" and torch.cuda.is_available():
+            # Allocator counters only: no device synchronization.
             out["allocated_bytes"] = int(torch.cuda.memory_allocated(self.device))
             out["max_allocated_bytes"] = int(torch.cuda.max_memory_allocated(self.device))
+            out["reserved_bytes"] = int(torch.cuda.memory_reserved(self.device))
+            out["max_reserved_bytes"] = int(torch.cuda.max_memory_reserved(self.device))
         return out
+
+    # ----------------------------------------------------------- shared engine
+    def memory_model(self) -> MemoryModel:
+        assert self.host is not None
+        s = self.settings
+        dims: dict[str, tuple[int, int, int]] = {}
+        for name, lin in find_target_modules(self.host.model, list(TARGETS)):
+            leaf = name.rsplit(".", 1)[-1]
+            fan_in, fan_out, layers = dims.get(leaf, (lin.in_features, lin.out_features, 0))
+            if (fan_in, fan_out) != (lin.in_features, lin.out_features):
+                raise RuntimeError(f"inconsistent shapes for {leaf}")
+            dims[leaf] = (fan_in, fan_out, layers + 1)
+        base = self.base_bytes if self.base_bytes is not None else int(torch.cuda.memory_allocated(self.device))
+        return MemoryModel(
+            # What this process can really use: free memory plus what its allocator already
+            # holds (excludes the CUDA context and anything else on the device).
+            capacity_bytes=int(torch.cuda.mem_get_info(self.device)[0] + torch.cuda.memory_reserved(self.device)),
+            base_bytes=base,
+            token_budget=s.shared_token_budget,
+            activation_bytes_per_token=s.activation_bytes_per_token,
+            safety_margin_bytes=s.memory_safety_margin_bytes,
+            dims=dims,
+        )
+
+    def shared_session(self) -> SharedSession:
+        """The shared multi-adapter session for this device (one per worker)."""
+        assert self.host is not None and self.encoder is not None and self.pad_id is not None
+        s = self.settings
+        backend = TorchSharedBackend(self.host, self.device, self.pad_id)
+        return SharedSession(
+            self.device_name,
+            TorchSlotManager(self.host, backend, s),
+            self.encoder,
+            CoreConfig(
+                token_budget=s.shared_token_budget,
+                min_retry_budget=s.min_retry_token_budget,
+                max_oom_retries=s.max_oom_retries,
+                oom_cooldown_passes=s.oom_cooldown_passes,
+                overflow_policy=s.shared_overflow_policy,
+                single_job_fallback=s.single_job_fallback,
+            ),
+            memory=self.memory_model(),
+            loss_scale=LossScaleConfig(s.init_loss_scale, s.min_loss_scale, s.loss_scale_growth_interval),
+        )
 
     # ----------------------------------------------------------------- training
     def new_job_state(self, job: Job) -> JobTrainState:
@@ -153,9 +276,4 @@ class TorchDeviceRuntime:
             return TrainOutcome(), None
 
     def export(self, job: Job, st: JobTrainState, out_dir: Path) -> None:
-        from safetensors.torch import save_file
-
-        tensors = st.adapter.peft_state_dict()
-        save_file(tensors, str(out_dir / ADAPTER_WEIGHTS_NAME), metadata={"format": "pt"})
-        cfg = adapter_config(job.lora.r, job.lora.alpha, job.lora.targets, self.settings.model_id)
-        (out_dir / ADAPTER_CONFIG_NAME).write_text(json.dumps(cfg, indent=2))
+        write_peft_adapter(st.adapter, job, self.settings.model_id, out_dir)

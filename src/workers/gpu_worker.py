@@ -1,8 +1,9 @@
-"""GPU worker loop.
+"""GPU worker loops.
 
-Phase 1 runs each worker as a thread inside the API process; worker ``i`` is
-bound to device ``cuda:i``. Phase 2 may move each worker into its own
-process (one CUDA context per GPU) behind the same scheduler interface.
+Each worker is a thread inside the API process; worker ``i`` is bound to
+device ``cuda:i``. ``GpuWorker`` trains one job at a time (single engine);
+``pool_worker.PoolWorker`` keeps a pool of jobs in shared passes (shared
+engine). ``WorkerPool`` picks the kind the engine supports.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from src.adapters.export import package_adapter
 from src.core.config import Settings
 from src.core.jobs import Job
 from src.engine.interfaces import TrainContext, TrainingEngine
+from src.scheduler.estimator import LinearWorkEstimator, WorkEstimator
 from src.scheduler.scheduler import Scheduler
 
 log = logging.getLogger(__name__)
@@ -96,12 +98,27 @@ class GpuWorker:
         if self._thread is not None:
             self._thread.join(timeout)
 
+    def stats(self) -> dict:
+        return {"jobs_completed": self.jobs_completed, "jobs_failed": self.jobs_failed}
+
 
 class WorkerPool:
-    def __init__(self, engine: TrainingEngine, scheduler: Scheduler, settings: Settings) -> None:
-        self.workers = [
-            GpuWorker(i, f"cuda:{i}", engine, scheduler, settings) for i in range(settings.num_workers)
-        ]
+    def __init__(
+        self,
+        engine: TrainingEngine,
+        scheduler: Scheduler,
+        settings: Settings,
+        estimator: Optional[WorkEstimator] = None,
+    ) -> None:
+        if getattr(engine, "supports_sessions", False):
+            from src.workers.pool_worker import PoolWorker
+
+            est = estimator if estimator is not None else LinearWorkEstimator(settings)
+            self.workers: list[GpuWorker] = [
+                PoolWorker(i, f"cuda:{i}", engine, scheduler, settings, est) for i in range(settings.num_workers)
+            ]
+        else:
+            self.workers = [GpuWorker(i, f"cuda:{i}", engine, scheduler, settings) for i in range(settings.num_workers)]
         self._engine = engine
         self._scheduler = scheduler
         self.started = False
@@ -120,3 +137,6 @@ class WorkerPool:
         for w in self.workers:
             w.stop(timeout)
         self.started = False
+
+    def stats(self) -> dict:
+        return {str(w.worker_id): w.stats() for w in self.workers}

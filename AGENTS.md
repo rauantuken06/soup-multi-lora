@@ -68,6 +68,15 @@ Training (Phase 2+):
 
 1. **Phase 1: backend foundation** (done). API, auth, job model, scheduler, workers, packaging, CPU tests, docs.
 2. **Phase 2: single-job GPU engine** (merged and GPU-validated on Kaggle 2 x T4: smoke test passed, full `tests/gpu` suite 10/10 including the microbatch diagnostics; H9 confirmed within the tested configurations. The official harness has not been run and no competition score exists; see `docs/progress.md`). Persistent FP16 base per GPU, PEFT-equivalent LoRA, soup-cli formatting, answer-only loss, AdamW per spec, exact step and loss reporting, PEFT export, readiness gated on both GPUs, `requirements-gpu.txt`, `notebooks/phase2_smoke.ipynb`. Real-engine preemption stays off until resume equivalence is verified.
-3. **Phase 3: throughput.** Multi-LoRA shared forward/backward (H2), answer-only logits (H3), length-aware packing (H4), fused AdamW (H5). Measure everything.
-4. **Phase 4: scheduling.** Calibrate the estimator on T4s, add deadline-aware dispatch and preemption with a real resume path (H6), and balance load across the 2 GPUs.
-5. **Phase 5: hardening.** Offline readiness checks, memory guards (OOM recovery means failing one job, never the service), artifact cleanup, and an end-to-end harness dry run.
+3. **Phase 3: shared multi-LoRA engine** (branch `feat/multi-lora-engine`; implemented and CPU-tested, **GPU-pending**). Several jobs' rows in one physical forward/backward over the frozen base (routed LoRA hooks), per-job loss normalization, loss scale, accumulator and AdamW; transactional pass/commit with overflow isolation, OOM retry and single-job fallback; memory-aware admission; profiles `stable` (default, Phase 2), `conservative-shared`, `experimental`. Validation: `notebooks/phase3_phase4_validation.ipynb`.
+4. **Phase 4: dynamic scheduling** (same branch; implemented and CPU-tested, **GPU-pending**). Continuous admission between passes, fast extra slot, least-slack pool order, adaptive estimator, two-GPU load balancing, shared preemption at committed boundaries (off by default), scheduling metrics.
+5. **Phase 5: performance and hardening.** Answer-only logits (H3), packing (H4), fused AdamW (H5), grouped LoRA kernels, async export, estimator and memory calibration, budget and pool-size sweeps, offline readiness checks, artifact cleanup, an end-to-end harness dry run.
+
+## Shared-engine rules (Phase 3+)
+
+- The torch-free modules `shared_plan`, `routing`, `shared_core`, `shared_session` and `memory` must not import torch. Torch lives in `shared_backend`, `lora` and `runtime`.
+- A job's loss denominator is its own whole-step supervised-token count. Never pool denominators across jobs.
+- Optimizer state changes only at commit. `done_steps` advances only after a successful commit. A job never receives rows of step k+1 before step k commits.
+- An overflow, NaN, OOM or commit failure may fail or retry only the jobs it belongs to. Never skip a step.
+- Loss scales must be powers of two (validated at startup).
+- The default profile stays `stable` until the shared engine passes the Kaggle notebook and shows a measured gain.
