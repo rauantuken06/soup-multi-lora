@@ -33,6 +33,18 @@ class DeadlineQueue:
         self._ids.discard(job.id)
         return job
 
+    def ordered(self) -> list[Job]:
+        """All queued jobs in pop order (does not modify the queue)."""
+        return [entry[3] for entry in sorted(self._heap, key=lambda e: e[:3])]
+
+    def remove(self, job: Job) -> None:
+        """Remove a specific queued job (admission may skip the head)."""
+        if job.id not in self._ids:
+            raise KeyError(job.id)
+        self._heap = [e for e in self._heap if e[3].id != job.id]
+        heapq.heapify(self._heap)
+        self._ids.discard(job.id)
+
     def __len__(self) -> int:
         return len(self._heap)
 

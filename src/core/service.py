@@ -11,7 +11,7 @@ from src.core.config import Settings
 from src.core.jobs import Example, Job, LoraConfig, Tier, TrainConfig
 from src.core.registry import JobRegistry
 from src.engine.interfaces import TrainingEngine
-from src.scheduler.estimator import LinearWorkEstimator, WorkEstimator, compute_deadline
+from src.scheduler.estimator import AdaptiveWorkEstimator, WorkEstimator, compute_deadline
 from src.scheduler.scheduler import Scheduler
 from src.workers.gpu_worker import WorkerPool
 
@@ -36,7 +36,8 @@ class Services:
         engine: TrainingEngine,
         clock: Callable[[], float] = time.time,
     ) -> "Services":
-        estimator = LinearWorkEstimator(settings)
+        settings.validate()
+        estimator = AdaptiveWorkEstimator(settings)
         scheduler = Scheduler(settings, estimator, clock=clock)
         return cls(
             settings=settings,
@@ -44,7 +45,7 @@ class Services:
             registry=JobRegistry(),
             estimator=estimator,
             scheduler=scheduler,
-            pool=WorkerPool(engine, scheduler, settings),
+            pool=WorkerPool(engine, scheduler, settings, estimator),
             clock=clock,
             started_at=clock(),
         )

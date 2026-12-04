@@ -79,7 +79,10 @@ def wait_for_status(client: TestClient, job: dict, wanted: set[str], timeout: fl
     body: dict = {}
     end = time.time() + timeout
     while time.time() < end:
-        body = client.get(f"/v1/jobs/{job['job_id']}", headers=auth(job["token"])).json()
+        r = client.get(f"/v1/jobs/{job['job_id']}", headers=auth(job["token"]))
+        # job["job_id"] must be the server-generated id from the POST response.
+        assert r.status_code == 200, f"status poll returned {r.status_code} (server job_id used?)"
+        body = r.json()
         if body["status"] in wanted:
             return body
         time.sleep(0.01)

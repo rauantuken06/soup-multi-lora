@@ -98,9 +98,14 @@ def get_stats(request: Request):
     return {
         "ready": True,
         "engine": svc.engine.name,
+        "profile": svc.settings.profile,
+        "engine_mode": svc.settings.engine_mode,
         "workers": len(svc.pool.workers),
         "uptime_s": round(max(0.0, time.time() - svc.started_at), 3),
         **svc.registry.counters(),
         "scheduler": svc.scheduler.stats(),
         "engine_stats": svc.engine.stats(),
+        "workers_stats": svc.pool.stats(),
+        "estimator": {"seconds_per_token": svc.estimator.seconds_per_token()},
+        "config": svc.settings.public_config(),
     }
