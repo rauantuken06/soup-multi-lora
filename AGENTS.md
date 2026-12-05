@@ -70,8 +70,31 @@ Training (Phase 2+):
 2. **Phase 2: single-job GPU engine** (merged and GPU-validated on Kaggle 2 x T4: smoke test passed, full `tests/gpu` suite 10/10 including the microbatch diagnostics; H9 confirmed within the tested configurations. The official harness has not been run and no competition score exists; see `docs/progress.md`). Persistent FP16 base per GPU, PEFT-equivalent LoRA, soup-cli formatting, answer-only loss, AdamW per spec, exact step and loss reporting, PEFT export, readiness gated on both GPUs, `requirements-gpu.txt`, `notebooks/phase2_smoke.ipynb`. Real-engine preemption stays off until resume equivalence is verified.
 3. **Phase 3: shared multi-LoRA engine** (branch `feat/multi-lora-engine`; implemented, CPU-tested, GPU-validated on Kaggle 2 x T4 at commit `7602b6a` plus local test-only fixes (all 14 notebook stages passed; full `tests/gpu` 27/27); official harness not run). Several jobs' rows in one physical forward/backward over the frozen base (routed LoRA hooks), per-job loss normalization, loss scale, accumulator and AdamW; transactional pass/commit with overflow isolation, OOM retry and single-job fallback; memory-aware admission; profiles `stable` (default, Phase 2), `conservative-shared`, `experimental`. Validation: `notebooks/phase3_phase4_validation.ipynb`.
 4. **Phase 4: dynamic scheduling** (same branch; implemented, CPU-tested, GPU-validated on Kaggle 2 x T4 at commit `7602b6a` plus local test-only fixes (all 14 notebook stages passed; full `tests/gpu` 27/27); official harness not run). Continuous admission between passes, fast extra slot, least-slack pool order, adaptive estimator, two-GPU load balancing, shared preemption at committed boundaries (off by default), scheduling metrics.
-5. **Official baseline (next).** Run `notebooks/harness_run.ipynb` (the kit's unmodified `run_stand.sh`) for `experimental` and `stable`, and record the scores. No production performance change before this baseline exists.
-6. **Phase 5: performance and hardening** (planned in `docs/phase5_backlog.md`; not started). Answer-only logits, heterogeneous padding, single-job fast path, routing overhead, memory calibration, async export, adaptive budget, fused AdamW; then offline readiness checks and artifact cleanup.
+5. **Official baseline** (done by the project owner on commit `f72bf08`):
+   - `stable` 1.1746, all gates passed;
+   - `experimental` 0, because the isolation gate failed with `/kaggle/working` full; one startup also hit a CUDA error on cuda:1.
+
+   Evidence: `docs/evidence/official_harness_evidence.zip`, `docs/progress.md`.
+6. **Phase 5: performance and reliability** (branch `feat/phase5-optimization`; implemented and CPU-tested only. No GPU test or official run yet.)
+   - Atomic validated artifacts with storage-failure classification, and async export.
+   - Sequential CUDA startup with retries and a process restart.
+   - Answer-only logits, the single-segment fast path, adaptive single/shared execution and deadline-count burst ordering.
+   - Candidate profiles `optimized-single`, `optimized-shared` and `adaptive-hybrid`.
+   - Validation: `notebooks/phase5_validation.ipynb`, then `notebooks/harness_run.ipynb`.
+   - Backlog status: `docs/phase5_backlog.md`.
+   - GPU-validated on Kaggle (`phase5_validation.ipynb`, all stages; `docs/evidence/phase5_evidence.zip`).
+7. **Submission** (`docs/submission.md`). `PRODUCTION_PROFILE` in `src/core/config.py` is what `run.sh` runs on a clean machine.
+   - Candidates: `release/adaptive-hybrid` and `release/optimized-single`, each with a pinned `notebooks/submission_*.ipynb`.
+   - A candidate becomes the submission only if its official run passes every gate.
+
+## Phase 5 rules
+
+- Every Phase 5 behaviour is a `SOUP_*` setting. `stable`, `conservative-shared` and `experimental` keep the Phase 4 values (`tests/test_phase5_profiles.py`). A candidate becomes the default only after it passes every official gate with a better score than `stable`'s 1.1746.
+- `full_logits_ce` is the reference loss. Keep it unchanged and selectable. `answer_only_ce` must use exactly the positions in `supervision.batch_supervision`. `supervision`, `ordering` and the planner stay torch-free.
+- An artifact is published only through `ArtifactStore.publish`, which validates, checks space, writes atomically and verifies. A job is `done` only after it returns. Every failure gets a classified reason, and no job may stay `running`.
+- The share policy may change only which rows share a physical pass. It must never touch per-job normalization, staging, commit or the optimizer.
+- Ordering uses only the service's own estimates and deadlines. Never use scenario names, harness data or benchmark-specific constants.
+- Notebooks keep raw harness outputs outside `/kaggle/working` and delete only path-checked run directories. They never copy previous runs.
 
 ## Shared-engine rules (Phase 3+)
 

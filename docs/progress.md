@@ -210,3 +210,216 @@ The stage-11 statistics block in the evidence file is cumulative since service s
 ### Not yet done
 - The official harness (`run_stand.sh`) has not been run, so there is no score. The notebook `notebooks/harness_run.ipynb` is prepared for it.
 - Phase 5 optimizations are planned in `docs/phase5_backlog.md`. None is implemented.
+
+## Official harness baseline (Kaggle 2 x T4, 2026-12-05; runs by the project owner)
+
+Source: `docs/evidence/official_harness_evidence.zip` (the kit's own `score.md`, `drive/*.json`, `iso/*.json`, service logs), produced with `notebooks/harness_run.ipynb` on branch `feat/multi-lora-engine` (commit `f72bf08`). Numbers below are copied from the kit's outputs.
+
+| Profile | Score | Gates | Ratios |
+|---|---|---|---|
+| `stable` | **1.1746** | all passed | steady 1.2795, burst 1.4221 (43/56 in SLA), hetero 1.1393, tiny 0.9181 |
+| `experimental` | **0** | isolation gate failed | raw geometric mean of the ratios ≈ 1.080 |
+
+Findings from the evidence (analysis, not new measurements):
+- **Experimental isolation failure.** The evaluator could not read `iso-N1b` and `iso-Pb` (`safetensors` header/size errors) while `/kaggle/working`, which held the kit's results directory, was 100 % full. The service's own final stats show 198/198 jobs done, 0 failed, and `solution.log` has no exception. That is consistent with truncation on the harness side when the disk filled. However, the kit also recorded those two jobs as still `running` at the end of isolation round 2 (round timeout ≈ 1800 s). That part is unexplained. **The root cause is not established.**
+- **Experimental first start.** `cuda:1` raised `CUDA driver error: operation not permitted` inside `model.to` during the parallel two-GPU bring-up. The service then stayed at 503 until the kit's 5-minute readiness limit.
+- **Burst.** 50 batch jobs arrive at t = 0 with a 360 s SLA. FIFO order (Phases 2-4) put 37 of them in SLA in the stable run.
+  - Replaying the stable run's per-job durations (`drive.json`) in shortest-first order gives 42/50. That is a **projection** with perfect estimates, not a measurement.
+- **Experimental slowdown** (single run): padding 38 %, batch admission delay mean 98 s, 34,159 `slots` deferrals.
+
+## Phase 5: performance and reliability (2026-12-05), branch `feat/phase5-optimization`
+
+**Status: implemented and CPU-tested only.**
+- No GPU test of this phase has run, and no official harness run used this code.
+- The default profile is still `stable`, unchanged.
+- Every Phase 5 behaviour is behind a setting that is off in `stable`, `conservative-shared` and `experimental`. This is checked by `tests/test_phase5_profiles.py`.
+
+### Implemented
+
+**P0: artifact and storage reliability** (`src/adapters/export.py`, `src/adapters/store.py`, `src/workers/completion.py`)
+
+*Validation before publishing.* Every adapter is validated before it is published:
+- the config (`peft_type`, `r`, `lora_alpha`, `target_modules`);
+- the safetensors header: dtype sizes, offsets that tile the data region exactly, and file size equal to 8 + header + data;
+- the LoRA A/B pairs and their ranks.
+
+*Atomic publishing:*
+- Free space is checked before writing, with `SOUP_ARTIFACT_RESERVE_MB` held in reserve (default 64).
+- The tar is written to a temporary file, then fsynced and re-read to check member sizes and the safetensors header inside it.
+- Only then `os.replace` plus a directory fsync.
+- Temporary files are removed on every error path. Stale `.*.tmp` files are removed at startup.
+
+*Failure handling:*
+- `ENOSPC`/`EDQUOT` → `InsufficientStorage`; other `OSError` → `StorageIOError`; invalid files → `ArtifactInvalid`.
+- Every failure marks the job `failed` with that reason. No job stays `running`.
+- `/v1/stats.artifacts` counts publications, failures by reason, and free bytes.
+
+*Async export* (`SOUP_ASYNC_EXPORT`, used by the candidates):
+- the GPU thread takes a CPU snapshot of the adapter;
+- a bounded per-worker writer writes, validates and publishes it, and only then calls `mark_done`;
+- on shutdown the queue is drained, and anything left is failed with `ShutdownBeforeExport`.
+
+**P0: CUDA startup reliability** (`src/engine/gpu_engine.py`, `src/engine/runtime.py`, `src/main.py`, `run.sh`)
+
+*In-process startup:*
+- `SOUP_STARTUP_MODE=sequential` (now the default for every profile): every CUDA context is created on the startup thread, one device at a time, with a probe kernel.
+- Then each device is loaded, warmed up and health-checked in turn: clean hooks, synchronize, base weights unchanged.
+- A failed device is closed (references dropped, cache emptied) and retried `SOUP_STARTUP_RETRIES` times (default 2), with backoff, within `SOUP_STARTUP_DEADLINE_S` (default 240 s).
+- If any device still fails, the engine is not ready. A one-GPU state is never reported healthy.
+- `/v1/stats.engine_stats.startup` reports attempts, seconds and errors per device.
+
+*Process-level retry in `run.sh`:*
+- `run.sh` sets `SOUP_EXIT_ON_STARTUP_FAILURE=1`, so a failed startup exits with uvicorn's code 3.
+- It then starts a fresh process (fresh CUDA contexts), at most `SOUP_MAX_STARTS` = 3 times.
+- One readiness budget (`SOUP_READY_BUDGET_S` = 300 s) counts from the start of `run.sh` and covers install, download, GPU startup and every restart.
+- Each attempt receives the remaining time, minus a 20 s margin, as its in-process `SOUP_STARTUP_DEADLINE_S`. No attempt starts with less than 45 s left.
+- Signals are forwarded to the child.
+- Without the flag (tests, direct uvicorn) the service keeps the Phase 4 behaviour and serves 503.
+
+**P1: answer-only logits (H3; `SOUP_ANSWER_ONLY_LOGITS`)** (`src/engine/supervision.py`, `src/engine/loss.py`)
+- The decoder produces hidden states. Only the supervised positions (`row * width + t - 1` where `labels[t] != -100`, the same set and order as the reference mask) go through `lm_head`, followed by an FP32 cross-entropy summed per segment.
+- The full-logits path is kept unchanged as the reference and default (`full_logits_ce`).
+- Used by both the single trainer and the shared backend.
+
+**P1: adaptive single/shared execution (`SOUP_SHARE_POLICY=adaptive`)** (`src/engine/shared_plan.py`, `src/engine/shared_core.py`, `src/workers/pool_worker.py`, `src/scheduler/scheduler.py`)
+
+*Planner:*
+- Pass cost is modelled as `overhead + rows x width` padded tokens.
+- A follower row joins a pass only if the cost stays within `(1 + SOUP_SHARE_MAX_LEADER_SLOWDOWN)` times the leader's own cost (default 0.5).
+- The overhead is learned online from measured pass times (exponentially weighted least squares; `SOUP_PASS_COST_LEARNING`), starting from the prior `SOUP_PASS_OVERHEAD_TOKENS` (default 1024).
+
+*Admission:*
+- A batch job whose step exceeds `SOUP_SHARE_MAX_STEP_TOKENS` (default 1024 tokens) does not join a busy pool.
+- Later batch jobs do not overtake it, so its GPU drains and it runs alone.
+
+*Supporting changes:*
+- Single-segment fast path (`SOUP_SINGLE_SEGMENT_FAST_PATH`): a one-job pass uses the plain Phase 2 hook instead of routing.
+- Starvation guard: a job idle for `SOUP_STARVATION_PASSES` passes (default 64) leads the next pass.
+- Counters: share-rejected rows, single-job passes, padding amplification, starvation promotions, learned overhead.
+
+**P1: burst ordering (`SOUP_BATCH_ORDER=deadline_count`)** (`src/scheduler/ordering.py`)
+- Moore-Hodgson ordering over batch jobs, extended to m GPUs. It maximizes the number of jobs that meet their deadline; with equal deadlines it runs the shortest first.
+- Running work counts as committed capacity.
+- Jobs waiting longer than `SOUP_MAX_QUEUE_WAIT_S` (default 900 s) go first.
+- Fast jobs keep priority.
+- The single engine calibrates the estimator only under this order. `edf` (Phase 4) is unchanged.
+
+**Instrumentation:** `SOUP_PROFILE_TIMING` turns on CUDA-event timing of the forward, `lm_head`/CE, backward, unscale/norm and optimizer phases. It is for development only, because it synchronizes. Its output appears in `/v1/stats.engine_stats.devices.*.timing_ms`.
+
+**Candidate profiles** (none validated; none is the default):
+
+| Profile | Contents |
+|---|---|
+| `optimized-single` | `stable` + answer-only logits + `deadline_count` + async export |
+| `optimized-shared` | `experimental` + the same + single-segment fast path |
+| `adaptive-hybrid` | `optimized-shared` + `share_policy=adaptive` |
+
+### Tests
+- **CPU:** `python -m pytest`: **659 passed, 35 deselected** (the GPU tests), on Windows with Python 3.10 and the local `.venv`.
+- **New CPU test files:**
+  - `test_artifact_reliability.py` (truncation, layout, ENOSPC at write/fsync/replace, EIO, concurrent exports, disk full through the service, interrupted serialization, async drain);
+  - `test_startup.py`; `test_run_sh.py` (needs bash);
+  - `test_supervision.py`; `test_ordering.py` (brute-force optimality on one machine; a synthetic burst simulation); `test_adaptive.py`;
+  - `test_phase5_profiles.py`; `test_harness_notebook.py`.
+- **GPU (written, not run):** `tests/gpu/test_phase5.py`, 8 tests, covering:
+  - answer-only vs full logits (FP32 control including a shifted-position negative control; Qwen FP16 step loss, gradients, AdamW update, memory; a 12-step run);
+  - shared answer-only and fast path vs reference (FP32);
+  - deferred vs synchronous export;
+  - phase timing;
+  - sequential startup and stop;
+  - a four-profile A/B over HTTP.
+
+  Also: `LoadedRuntime` in `tests/gpu/test_shared_scheduler_gpu.py` gained a no-op `close()`, because `engine.stop()` now closes runtimes and must not close the shared session fixture.
+- **Notebooks:**
+  - `notebooks/phase5_validation.ipynb` (13 stages, generated by `make_phase5_validation.py`).
+  - `notebooks/harness_run.ipynb` now:
+    - writes raw kit outputs to `/tmp/harness-raw`;
+    - checks free space before each run;
+    - keeps compact evidence (no adapters) plus a zip;
+    - never copies previous runs;
+    - deletes only path-checked run directories;
+    - records the commit, configuration and versions, and marks incomplete runs.
+
+### Not yet done
+- No Phase 5 GPU test has run, and no Phase 5 profile has an official score. Speed, memory and score effects are unknown until `phase5_validation.ipynb` and `harness_run.ipynb` run on Kaggle.
+- Not implemented from the backlog:
+  - length-aware/heterogeneous padding control beyond the adaptive share limit (H4);
+  - routing-overhead reduction beyond the fast path;
+  - memory-model recalibration;
+  - adaptive token budget;
+  - fused AdamW (H5).
+
+  No measurement justified any of them yet.
+- The experimental isolation failure's "still running" observation is unexplained. The storage fixes remove the confirmed disk-full mechanism, not necessarily that one.
+
+### Pre-GPU audit (2026-12-05; CPU only, no new optimizations, no threshold changes)
+
+| Check | Finding | Fix |
+|---|---|---|
+| 300 s readiness budget | The in-process startup deadline (240 s) counted from process start, so time spent in pip and the model download was not deducted, and every restart got a fresh 240 s. | `run.sh` keeps one budget (`SOUP_READY_BUDGET_S` = 300) from script start. Each attempt receives what remains, minus a 20 s margin, as `SOUP_STARTUP_DEADLINE_S`. No attempt starts with less than 45 s left. Tests: `tests/test_run_sh.py`. |
+| Disk usage | Job state is in memory only, so archives and staging directories left by an earlier process can never be downloaded. They accumulated in the data dir (default `/tmp/soup-multi-lora`) across restarts and harness runs. | `ArtifactStore.prepare()` removes them at startup (only `*.tar` files and staging subdirectories in its own directories) and counts `orphans_removed`. Both notebooks check that the service data dir is not on `/kaggle/working`. The harness notebook also checks free space there. |
+| Interpreter | The notebooks ran pip, pytest and the offline config check with the kernel's `sys.executable`. The harness notebook also required `python` on PATH to be that interpreter. Earlier Kaggle sessions used `/usr/bin/python3` in the kernel, while the GPU stack was in `/usr/local/bin/python`. | One interpreter is chosen in cell 1: the first of `SOUP_PYTHON`, `/usr/local/bin/python`, `python`, `python3`, `sys.executable` that imports torch and sees 2 CUDA devices. It is recorded in the state file and exposed as `python`, `python3` and `pip` through `/tmp/soup-pybin` (first on PATH) and as `PYTHON` for `run.sh`. Every subprocess uses it (test: `tests/test_harness_notebook.py`). |
+| Async export: shutdown | `drain()` blocked forever on `put(None)` when the queue was full behind a stuck write. | Bounded `put`. Completions submitted after `drain` run inline. |
+| Async export: race | If `drain` failed a job while the writer was marking it done, `_fail` still ran its cleanup and deleted the published archive of a `done` job. | `_fail` cleans up only if it actually made the job `failed`. If `mark_failed` raises `InvalidTransition`, it touches nothing. |
+| Async export: callbacks | An exception from `on_done` could escape after the job was already `done`. | The exception is caught and logged. |
+| Terminal states | — | New test: training, export and publication failures, in both sync and async mode through the service. Every job ends `done` with a valid tar, or `failed` with 409 on `/adapter`. None is left `queued` or `running`. |
+| Isolation stage | The Phase 5 notebook had no isolation stage with dynamic admission and concurrent exports. | `test_isolation_under_dynamic_admission_and_concurrent_exports` for `adaptive-hybrid` and `optimized-shared` covers canary, garbage neighbour, 8 staggered jobs and async exports, and validates every served archive. It is notebook stage 7b. |
+| Evidence archive | `docs/evidence/official_harness_evidence.zip`: 433 files (JSON, logs, `score.md`, `ready.txt`); no adapters, tars or weights. | No tokens, credentials, keys, e-mails or personal names found. It contains the public kit dataset path (with the kit publisher's Kaggle username), the kit's SHA-256 values, the reference metrics copied into `state.json`, and the solution commit. Committed unchanged. |
+
+## Phase 5 GPU validation and release candidates (2026-12-05)
+
+**GPU validation:** `notebooks/phase5_validation.ipynb` ran on Kaggle 2 x T4 at commit `c27dba0` with
+test-only fixes. Every stage passed:
+- CPU suite on Kaggle: 672 passed;
+- GPU regression: 26 passed;
+- answer-only, fast path, isolation, export, startup and profile A/B stages.
+
+Evidence: `docs/evidence/phase5_evidence.zip`. The test-only fixes are now committed: `8a7337a` (adapter path,
+export directories) and `90d56f1` (interpreter shim, commit/pytest parsing). Measured numbers are in
+`docs/hypotheses.md` (H3, H21, H23–H25).
+
+**Official runs reported by the project owner** (open seed; raw outputs not in this repo):
+- `optimized-single`: geo-mean of ratios 1.293, with the quality gate failed. The old harness notebook
+  renamed the live results directory, which explains the failure but does not confirm it (H27).
+- `optimized-shared`: 1.128, all gates passed (H26).
+
+**Infrastructure:**
+- `notebooks/nb_common.py` holds the shared notebook code: a non-recursive interpreter shim, commit
+  normalization and pytest summary parsing.
+- `harness_run.ipynb` refuses to touch results while any `run_stand.sh` is alive.
+- `notebooks/make_submission.py` builds the brief 5.1 notebook. It runs
+  `bash run_stand.sh /kaggle/working/solution /kaggle/working/stand-out` unchanged and at most once (lock,
+  liveness check, re-attach), and sets no `SOUP_*` variable.
+
+**Production default:**
+- `PRODUCTION_PROFILE` in `src/core/config.py` is what `run.sh` runs on a clean machine. It is still `stable`
+  on this branch.
+- Release candidates: `release/adaptive-hybrid` (`acb872d`) and `release/optimized-single` (`4b85163`), each
+  with a pinned notebook (`notebooks/submission_*.ipynb`).
+- Procedure and decision rule: `docs/submission.md`. Writeup draft: `docs/writeup.md`.
+
+**No scheduler change was made.** The adaptive share policy already keeps large batch steps out of busy pools,
+which is what the official data (H26) calls for. A further scheduling change could not be measured before the
+deadline, and the only measurement available is one official run per candidate.
+
+**Tests:** `python -m pytest` gives 694 passed and 37 deselected on this branch. Each release commit gives
+692 passed and 37 deselected. `git diff --check`, `bash -n run.sh` and `py_compile` are clean.
+
+**Not run:** no official run of `adaptive-hybrid` and no clean rerun of `optimized-single` yet.
+
+## Final submission (2026-12-05)
+
+**Official open-seed run:** Kaggle Notebook Version #3 of `notebooks/submission_adaptive-hybrid.ipynb`, commit
+`acb872dc427af70ad7e9e4e79a4516535760aed6` (`release/adaptive-hybrid`, tag `submission-v1`), production profile
+`adaptive-hybrid`.
+- Score: **1.3268**, with every gate passed: API, quality, isolation, all four scenarios.
+- Ratios: steady 1.3465, burst 1.5909, hetero 1.1556, tiny 1.2517.
+- Jobs: 176/186 in SLA, all delivered. Ready after 24 s.
+
+These values were reported by the project owner from the notebook output. The output files themselves are not
+yet in `docs/evidence/`.
+
+The organizers' hidden-seed scoring run is separate, and its result is unknown.
+
+Development stopped here. `feat/phase5-optimization` keeps `PRODUCTION_PROFILE = "stable"`. The submitted
+code is the release commit above, which differs from `7a316a0` only in that constant.

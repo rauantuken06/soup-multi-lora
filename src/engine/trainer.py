@@ -26,13 +26,13 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 import torch
-import torch.nn.functional as F
 
 from src.engine.batching import StepPlan, TrainCursor, accumulate_token_weighted, split_microbatches
 
 # Requires torch >= 2.6 (get_total_norm / clip_grads_with_norm_); soup-cli 0.78.0 requires the same.
 from src.engine.formatting import IGNORE_INDEX, EncodedExample
 from src.engine.lora import LoraAdapter, LoraHost
+from src.engine.loss import NO_TIMER, segment_ce
 
 
 class NonFiniteLossError(RuntimeError):
@@ -124,21 +124,27 @@ class Trainer:
         pad_id: int,
         micro_token_budget: int,
         amp: bool = True,
+        answer_only: bool = False,
+        timer=NO_TIMER,
     ) -> None:
         self.host = host
         self.device = device
         self.pad_id = pad_id
         self.budget = micro_token_budget
         self.amp = amp  # production: always True (fp16 autocast). False = fp32 control for diagnostics.
+        # False: the Phase 2 full-logits loss (reference). True: answer-only logits (H3), same objective.
+        self.answer_only = answer_only
+        self.timer = timer
 
     def _ce_sum(self, rows: list[EncodedExample]) -> torch.Tensor:
         ids, att, lab = collate(rows, self.pad_id, self.device)
-        with torch.autocast("cuda", dtype=torch.float16, enabled=self.amp):
-            logits = self.host.model(input_ids=ids, attention_mask=att, use_cache=False).logits
-        shift_labels = lab[:, 1:]
-        mask = shift_labels != IGNORE_INDEX
-        selected = logits[:, :-1][mask].float()
-        return F.cross_entropy(selected, shift_labels[mask], reduction="sum")
+        losses = segment_ce(self.host.model, ids, att, lab, rows, ids.shape[1], [len(rows)],
+                            answer_only=self.answer_only, amp=self.amp, timer=self.timer)
+        return losses.sums[0]
+
+    def _backward(self, s: torch.Tensor, weight: float) -> None:
+        with self.timer.phase("backward"):
+            s.backward()
 
     def microbatches(self, st: JobTrainState, indices: list[int], budget: Optional[int] = None) -> list[list[EncodedExample]]:
         rows = [st.encoded[i] for i in indices]
@@ -161,7 +167,7 @@ class Trainer:
             groups,
             targets_of=lambda g: sum(r.n_targets for r in g),
             forward_sum=self._ce_sum,
-            backward=lambda s, w: (s * (w * scale)).backward(),
+            backward=lambda s, w: self._backward(s * (w * scale), w),
         )
         grads = [p.grad for p in params if p.grad is not None]
         torch._foreach_mul_(grads, 1.0 / scale)
@@ -184,9 +190,13 @@ class Trainer:
             if st.loss_scale < cfg.min_loss_scale:
                 raise GradientOverflowError(f"gradients overflow at minimum loss scale (step {st.cursor.done_steps + 1})")
         # Same as clip_grad_norm_(params, max_norm): it computes this norm, then scales.
-        torch.nn.utils.clip_grads_with_norm_(params, cfg.max_grad_norm, g.norm, foreach=True)
-        st.optimizer.step()
+        with self.timer.phase("optimizer"):
+            torch.nn.utils.clip_grads_with_norm_(params, cfg.max_grad_norm, g.norm, foreach=True)
+            st.optimizer.step()
         st.optimizer.zero_grad(set_to_none=True)
+        flush = getattr(self.timer, "flush", None)
+        if flush is not None:
+            flush()
         st.good_steps += 1
         if st.good_steps % cfg.growth_interval == 0:
             st.loss_scale *= 2.0

@@ -15,7 +15,9 @@ One pass:
    job are contiguous; no sequence ever attends to another row);
 2. attach routed LoRA hooks (``LoraHost.attached_routes``; always detached);
 3. one forward of the frozen fp16 base under fp16 autocast, computing the
-   full-sequence logits once for the whole batch;
+   full-sequence logits once for the whole batch (or, with ``answer_only``, the
+   logits of the supervised positions only; ``loss.py``). A pass with a single
+   job may use the plain single-adapter hook (``fast_path``);
 4. per job: FP32 cross-entropy *sum* over its own shifted supervised positions,
    weighted by ``loss_scale_i * (1 / N_step_i)`` exactly as Phase 2 weights a
    microbatch, summed over jobs, and **one** backward;
@@ -42,10 +44,9 @@ from dataclasses import dataclass
 from typing import Optional, Sequence
 
 import torch
-import torch.nn.functional as F
 
-from src.engine.formatting import IGNORE_INDEX
 from src.engine.lora import LoraAdapter, LoraHost
+from src.engine.loss import NO_TIMER, segment_ce
 from src.engine.routing import build_routes, layout
 from src.engine.shared_core import CommitOutcome, PassInput, PassOutOfMemory, SegmentOutcome
 from src.engine.trainer import OptimConfig, collate
@@ -90,13 +91,29 @@ def _is_oom(exc: BaseException) -> bool:
 
 
 class TorchSharedBackend:
-    def __init__(self, host: LoraHost, device: torch.device, pad_id: int, amp: bool = True) -> None:
+    def __init__(
+        self,
+        host: LoraHost,
+        device: torch.device,
+        pad_id: int,
+        amp: bool = True,
+        answer_only: bool = False,
+        fast_path: bool = False,
+        timer=NO_TIMER,
+    ) -> None:
         self.host = host
         self.device = device
         self.pad_id = pad_id
         self.amp = amp  # production: True (fp16 autocast); False = fp32 control in diagnostics
+        # Same objective, logits only at supervised positions (H3); False = Phase 3 reference.
+        self.answer_only = answer_only
+        # A pass with a single job uses the plain single-adapter hook (Phase 2 forward).
+        self.fast_path = fast_path
+        self.timer = timer
         self.slots: dict[str, Slot] = {}
         self._in_pass: list[str] = []
+        self.single_hook_passes = 0
+        self.routed_passes = 0
 
     # ---------------------------------------------------------------- slots
     def add_slot(self, key: str, adapter: LoraAdapter, cfg: OptimConfig) -> None:
@@ -154,43 +171,54 @@ class TorchSharedBackend:
             slot.clear_grads()  # p.grad is scratch space for this pass only
         rows = [r for s in segs for r in s.rows]
         ids, att, lab = collate(rows, self.pad_id, self.device)
-        ranges = layout([(s.key, len(s.rows)) for s in segs])
+        seg_rows = [len(s.rows) for s in segs]
         adapters = {k: self.slots[k].adapter for k in keys}
-        routes = build_routes(ranges, {k: list(a.weights) for k, a in adapters.items()})
+        if self.fast_path and len(segs) == 1:
+            attach = self.host.attached(adapters[keys[0]])  # exactly the Phase 2 hook
+            self.single_hook_passes += 1
+        else:
+            ranges = layout([(s.key, len(s.rows)) for s in segs])
+            routes = build_routes(ranges, {k: list(a.weights) for k, a in adapters.items()})
+            attach = self.host.attached_routes(routes, adapters)
+            self.routed_passes += 1
 
         self.host.model.eval()
-        with self.host.attached_routes(routes, adapters):
-            with torch.autocast("cuda", dtype=torch.float16, enabled=self.amp):
-                logits = self.host.model(input_ids=ids, attention_mask=att, use_cache=False).logits
-            shift = lab[:, 1:]
+        with attach:
+            losses = segment_ce(self.host.model, ids, att, lab, rows, ids.shape[1], seg_rows,
+                                answer_only=self.answer_only, amp=self.amp, timer=self.timer)
             total = None
-            loss_sums, counts = [], []
-            for seg, rr in zip(segs, ranges):
-                sl = shift[rr.start : rr.end]
-                mask = sl != IGNORE_INDEX
-                selected = logits[rr.start : rr.end, :-1][mask].float()
-                ce = F.cross_entropy(selected, sl[mask], reduction="sum")
+            loss_sums = []
+            for seg, ce in zip(segs, losses.sums):
                 loss_sums.append(ce.detach())
-                counts.append(mask.sum())
                 term = ce * ((1.0 / seg.step_targets) * seg.loss_scale)  # Phase 2 weighting
                 total = term if total is None else total + term
-            del logits
-            total.backward()
+            del losses.sums[:]
+            with self.timer.phase("backward"):
+                total.backward()
         norms = []
-        for seg in segs:
-            slot = self.slots[seg.key]
-            grads = [p.grad if p.grad is not None else torch.zeros_like(p) for p in slot.params()]
-            torch._foreach_mul_(grads, 1.0 / seg.loss_scale)  # unscale (exact: power of two)
-            slot.staged = grads
-            slot.clear_grads()
-            norms.append(torch.nn.utils.get_total_norm(grads, foreach=True).float())
+        with self.timer.phase("unscale_norm"):
+            for seg in segs:
+                slot = self.slots[seg.key]
+                grads = [p.grad if p.grad is not None else torch.zeros_like(p) for p in slot.params()]
+                torch._foreach_mul_(grads, 1.0 / seg.loss_scale)  # unscale (exact: power of two)
+                slot.staged = grads
+                slot.clear_grads()
+                norms.append(torch.nn.utils.get_total_norm(grads, foreach=True).float())
         n = len(segs)
-        vals = torch.stack([*loss_sums, *(c.float() for c in counts), *norms]).tolist()  # one host sync
+        host_counts = all(isinstance(c, int) for c in losses.counts)
+        if host_counts:  # answer-only: counts are known on the host already
+            vals = torch.stack([*loss_sums, *norms]).tolist()  # one host sync
+            counts = list(losses.counts)
+            norm_vals = vals[n:]
+        else:
+            vals = torch.stack([*loss_sums, *(c.float() for c in losses.counts), *norms]).tolist()  # one host sync
+            counts = [int(v) for v in vals[n : 2 * n]]
+            norm_vals = vals[2 * n :]
+        if hasattr(self.timer, "flush"):
+            self.timer.flush()
         self._in_pass = []
         return {
-            seg.key: SegmentOutcome(
-                loss_sum=vals[i], targets=int(vals[n + i]), grad_finite=math.isfinite(vals[2 * n + i])
-            )
+            seg.key: SegmentOutcome(loss_sum=vals[i], targets=counts[i], grad_finite=math.isfinite(norm_vals[i]))
             for i, seg in enumerate(segs)
         }
 
@@ -243,12 +271,19 @@ class TorchSharedBackend:
                 continue
             failure = None
             try:
-                torch.nn.utils.clip_grads_with_norm_(slot.params(), slot.cfg.max_grad_norm, norm, foreach=True)
-                slot.optimizer.step()
+                with self.timer.phase("optimizer"):
+                    torch.nn.utils.clip_grads_with_norm_(slot.params(), slot.cfg.max_grad_norm, norm, foreach=True)
+                    slot.optimizer.step()
             except Exception as exc:  # noqa: BLE001 - fail only this job; its AdamW state may be partially updated
                 failure = type(exc).__name__
             slot.optimizer.zero_grad(set_to_none=True)
             if failure is not None and self.device.type == "cuda":
                 torch.cuda.empty_cache()  # give the jobs still to step a chance
             out[k] = CommitOutcome(failure is None, grad_norm=v, error=failure)
+        if hasattr(self.timer, "flush"):
+            self.timer.flush()
         return out
+
+    def stats(self) -> dict:
+        return {"single_hook_passes": self.single_hook_passes, "routed_passes": self.routed_passes,
+                "timing_ms": self.timer.stats() if hasattr(self.timer, "stats") else None}

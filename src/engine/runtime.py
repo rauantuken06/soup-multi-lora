@@ -21,6 +21,7 @@ from src.core.jobs import Example, Job
 from src.engine.formatting import SoupEncoder
 from src.engine.interfaces import ADAPTER_CONFIG_NAME, ADAPTER_WEIGHTS_NAME, TrainContext, TrainOutcome
 from src.engine.lora import LoraAdapter, LoraHost, find_target_modules
+from src.engine.loss import PhaseTimer
 from src.engine.memory import MemoryModel
 from src.engine.peft_format import adapter_config
 from src.engine.shared_backend import TorchSharedBackend
@@ -40,14 +41,50 @@ def model_source(settings: Settings) -> str:
     return settings.model_path or settings.model_id
 
 
-def write_peft_adapter(adapter: LoraAdapter, job: Job, model_id: str, out_dir: Path) -> None:
+def init_cuda_device(device: str) -> None:
+    """Create ``device``'s CUDA context on the calling thread and check it works.
+
+    Called once per device, one device at a time, before any model is loaded
+    (``StartupPolicy.mode == "sequential"``), so contexts are never created
+    concurrently from several threads.
+    """
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        raise RuntimeError(f"{device} is not a CUDA device")
+    torch.cuda.init()
+    with torch.cuda.device(dev):
+        probe = torch.ones(4, device=dev)
+        if float((probe * 2).sum().item()) != 8.0:
+            raise RuntimeError(f"CUDA arithmetic check failed on {device}")
+        del probe
+        torch.cuda.synchronize(dev)
+
+
+def write_peft_files(tensors: dict, cfg: dict, out_dir: Path) -> None:
     """Write exactly adapter_model.safetensors and adapter_config.json (PEFT layout)."""
     from safetensors.torch import save_file
 
-    tensors = adapter.peft_state_dict()
     save_file(tensors, str(out_dir / ADAPTER_WEIGHTS_NAME), metadata={"format": "pt"})
-    cfg = adapter_config(job.lora.r, job.lora.alpha, job.lora.targets, model_id)
     (out_dir / ADAPTER_CONFIG_NAME).write_text(json.dumps(cfg, indent=2))
+
+
+def write_peft_adapter(adapter: LoraAdapter, job: Job, model_id: str, out_dir: Path) -> None:
+    write_peft_files(adapter.peft_state_dict(), adapter_config(job.lora.r, job.lora.alpha, job.lora.targets, model_id),
+                     out_dir)
+
+
+def deferred_peft_export(adapter: LoraAdapter, job: Job, model_id: str):
+    """CPU copy of the adapter now (on the GPU thread); the returned writer only does file I/O."""
+    tensors = adapter.peft_state_dict()  # .to("cpu") copies: later GPU work cannot change them
+    cfg = adapter_config(job.lora.r, job.lora.alpha, job.lora.targets, model_id)
+    return lambda out_dir: write_peft_files(tensors, cfg, out_dir)
+
+
+def starvation_passes(settings: Settings) -> int:
+    """Pool fairness guard: on for the Phase 5 policies that can reorder a pool, off otherwise."""
+    if settings.share_policy == "adaptive" or settings.batch_order == "deadline_count":
+        return settings.starvation_passes
+    return 0
 
 
 def optim_config(settings: Settings, lr: float) -> OptimConfig:
@@ -77,6 +114,9 @@ class TorchSlotManager:
     def export(self, key: str, job: Job, out_dir: Path) -> None:
         write_peft_adapter(self.backend.slots[key].adapter, job, self.settings.model_id, out_dir)
 
+    def prepare_export(self, key: str, job: Job):
+        return deferred_peft_export(self.backend.slots[key].adapter, job, self.settings.model_id)
+
     def suspend(self, key: str):
         return self.backend.suspend(key)
 
@@ -98,6 +138,7 @@ class TorchDeviceRuntime:
         self.base_fingerprint_at_load: Optional[float] = None
         self.pad_id: Optional[int] = None
         self.base_bytes: Optional[int] = None  # allocated after load + warmup (memory model)
+        self.timer = PhaseTimer(self.device, settings.profile_timing)
 
     # ----------------------------------------------------------------- startup
     def load(self) -> None:
@@ -124,9 +165,32 @@ class TorchDeviceRuntime:
         self.host = LoraHost(model)
         self.encoder = SoupEncoder(tok)
         self.pad_id = pad_id
-        self.trainer = Trainer(self.host, self.device, pad_id, self.settings.micro_token_budget)
+        self.trainer = Trainer(self.host, self.device, pad_id, self.settings.micro_token_budget,
+                               answer_only=self.settings.answer_only_logits, timer=self.timer)
         self.base_fingerprint_at_load = self.base_fingerprint()
         log.info("loaded %s on %s", src, self.device_name)
+
+    def health_check(self) -> None:
+        """After warmup: no adapter left attached, base weights unchanged, device responsive."""
+        if self.host is None or not self.host.is_clean:
+            raise RuntimeError(f"{self.device_name}: base model missing or an adapter is still attached")
+        with torch.cuda.device(self.device):
+            torch.cuda.synchronize(self.device)
+        if self.base_fingerprint() != self.base_fingerprint_at_load:
+            raise RuntimeError(f"{self.device_name}: base weights changed during warmup")
+
+    def close(self) -> None:
+        """Drop the model and cached memory of this device (failed startup attempt or shutdown)."""
+        import gc
+
+        self.host = self.encoder = self.trainer = None
+        gc.collect()
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            try:
+                with torch.cuda.device(self.device):
+                    torch.cuda.empty_cache()
+            except Exception:  # the context may be unusable after a driver error
+                log.warning("empty_cache failed on %s", self.device_name)
 
     def warmup(self) -> None:
         """Run real optimizer steps on a throwaway adapter before readiness."""
@@ -150,7 +214,7 @@ class TorchDeviceRuntime:
         from src.engine.batching import StepPlan, TrainCursor
         from src.engine.shared_core import ProgressState, SharedTrainerCore
 
-        backend = TorchSharedBackend(self.host, self.device, self.pad_id)
+        backend = self._backend()
         core = SharedTrainerCore(backend, CoreConfig(token_budget=self.settings.shared_token_budget,
                                                      min_retry_budget=min(self.settings.min_retry_token_budget,
                                                                           self.settings.shared_token_budget)))
@@ -171,6 +235,12 @@ class TorchDeviceRuntime:
             raise RuntimeError("shared warmup did not finish cleanly")
 
     # ------------------------------------------------------------------ helpers
+    def _backend(self) -> TorchSharedBackend:
+        assert self.host is not None and self.pad_id is not None
+        s = self.settings
+        return TorchSharedBackend(self.host, self.device, self.pad_id, answer_only=s.answer_only_logits,
+                                  fast_path=s.single_segment_fast_path, timer=self.timer)
+
     def _optim(self, lr: float) -> OptimConfig:
         return optim_config(self.settings, lr)
 
@@ -185,6 +255,12 @@ class TorchDeviceRuntime:
 
     def stats(self) -> dict:
         out = dict(self._stats)
+        timing = self.timer.stats()
+        if timing is not None:
+            out["timing_ms"] = timing
+        backend = getattr(self, "_session_backend", None)
+        if backend is not None:
+            out["shared_backend"] = backend.stats()
         if self.device.type == "cuda" and torch.cuda.is_available():
             # Allocator counters only: no device synchronization.
             out["allocated_bytes"] = int(torch.cuda.memory_allocated(self.device))
@@ -220,7 +296,8 @@ class TorchDeviceRuntime:
         """The shared multi-adapter session for this device (one per worker)."""
         assert self.host is not None and self.encoder is not None and self.pad_id is not None
         s = self.settings
-        backend = TorchSharedBackend(self.host, self.device, self.pad_id)
+        backend = self._backend()
+        self._session_backend = backend
         return SharedSession(
             self.device_name,
             TorchSlotManager(self.host, backend, s),
@@ -232,9 +309,15 @@ class TorchDeviceRuntime:
                 oom_cooldown_passes=s.oom_cooldown_passes,
                 overflow_policy=s.shared_overflow_policy,
                 single_job_fallback=s.single_job_fallback,
+                share_policy=s.share_policy,
+                max_leader_slowdown=s.share_max_leader_slowdown,
+                overhead_tokens=float(s.pass_overhead_tokens),
+                cost_learning=s.pass_cost_learning,
+                starvation_passes=starvation_passes(s),
             ),
             memory=self.memory_model(),
             loss_scale=LossScaleConfig(s.init_loss_scale, s.min_loss_scale, s.loss_scale_growth_interval),
+            deferred_export=s.async_export,
         )
 
     # ----------------------------------------------------------------- training
@@ -270,10 +353,15 @@ class TorchDeviceRuntime:
                 st.move_to("cpu")  # free GPU memory while queued; state kept exactly
                 self._stats["jobs_paused"] += 1
                 return TrainOutcome(paused=True), st
-            self.export(job, st, ctx.output_dir)
+            tokens = sum(e.length for e in st.encoded) * job.train.epochs
             self._stats["jobs_trained"] += 1
+            if self.settings.async_export:
+                export = deferred_peft_export(st.adapter, job, self.settings.model_id)
+                log.info("job trained on %s in %.2fs (export deferred)", self.device_name, time.perf_counter() - t0)
+                return TrainOutcome(export=export, real_tokens=tokens), None
+            self.export(job, st, ctx.output_dir)
             log.info("job trained on %s in %.2fs", self.device_name, time.perf_counter() - t0)
-            return TrainOutcome(), None
+            return TrainOutcome(real_tokens=tokens), None
 
     def export(self, job: Job, st: JobTrainState, out_dir: Path) -> None:
         write_peft_adapter(st.adapter, job, self.settings.model_id, out_dir)

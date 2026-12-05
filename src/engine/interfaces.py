@@ -3,7 +3,8 @@
 An engine trains one LoRA adapter per job on a frozen base model. It must:
 
 * write exactly ``adapter_config.json`` and ``adapter_model.safetensors``
-  (PEFT-compatible) into ``ctx.output_dir``;
+  (PEFT-compatible) into ``ctx.output_dir``, or return them as a deferred
+  ``TrainOutcome.export`` writer (asynchronous export);
 * call ``ctx.report_step(done_steps, loss)`` after every optimizer step;
 * check ``ctx.should_yield()`` only at optimizer-step boundaries and, if it
   chooses to yield, keep the job's full training state (LoRA weights, AdamW
@@ -41,6 +42,12 @@ class TrainContext:
 @dataclass(frozen=True)
 class TrainOutcome:
     paused: bool = False
+    # Optional deferred writer of the two PEFT files into a directory. An engine that
+    # returns one has NOT written ``ctx.output_dir`` itself; the worker calls it (inline
+    # or on its export thread) before packaging. It must hold CPU copies only.
+    export: Optional[Callable[[Path], None]] = None
+    # Unpadded tokens trained (all epochs); 0 = unknown. Feeds the work estimator.
+    real_tokens: int = 0
 
 
 class TrainingEngine(ABC):

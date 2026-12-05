@@ -17,12 +17,13 @@ from tests.fakes import FakeEngine, write_minimal_safetensors
 from tests.helpers import auth, client_for, submit, wait_for_status
 
 EXPECTED = ["adapter_config.json", "adapter_model.safetensors"]
+VALID_CONFIG = {"peft_type": "LORA", "r": 8, "lora_alpha": 16, "target_modules": ["q_proj"]}
 
 
 def _adapter_dir(tmp_path):
     d = tmp_path / "staging"
     d.mkdir()
-    (d / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 8}))
+    (d / "adapter_config.json").write_text(json.dumps(VALID_CONFIG))
     write_minimal_safetensors(d / "adapter_model.safetensors")
     return d
 

@@ -12,6 +12,8 @@ kit's own outputs. It never edits, copies over or re-implements any harness file
 import json
 from pathlib import Path
 
+from nb_common import COMMIT_BLOCK, PARSE_PYTEST_BLOCK, PY_BLOCK
+
 cells = []
 
 
@@ -25,7 +27,7 @@ def code(s):
 
 
 md(r"""
-# Official harness run (Kaggle T4 x2): pre-optimization baseline
+# Official harness runs (Kaggle T4 x2): baseline and Phase 5 candidate profiles
 
 **Setup**
 1. Kaggle settings: **Accelerator: GPU T4 x2**, **Internet: on**. The harness itself needs the network
@@ -43,6 +45,19 @@ harness files.
 keeps running if the kernel restarts. Cell 7b re-attaches to it, and cell 7c aborts it and cleans up the GPUs.
 A finished profile is not rerun unless you delete its entry or set `FORCE_RERUN`.
 
+**Storage (Phase 5).** The kit writes everything it downloads (isolation adapters, drive outputs) into the
+results directory. In the first official runs that directory was on `/kaggle/working`, which filled to 100 %
+and coincided with truncated `.safetensors` reads in the isolation evaluation. Now:
+- raw kit outputs go to `RAW_OUT` (default `/tmp/harness-raw`, a different filesystem from `/kaggle/working`);
+- every run starts only if `RAW_OUT`, `/kaggle/working` and the HF cache each have at least `MIN_FREE_GB` free;
+- after a run, only compact evidence (JSON, `score.md`, `ready.txt`, log tails; no adapters, tars or weights) is
+  copied to `/kaggle/working/harness/evidence/<profile>/`, together with the commit, effective config and package
+  versions, and zipped to `/kaggle/working/harness/evidence.zip`;
+- a previous raw directory is never copied: it is deleted only after its evidence is recorded, by a path-checked
+  delete that refuses anything outside `RAW_OUT`;
+- a run is marked `complete` only if the kit exited 0 and wrote `drive/score.json`; anything else is recorded as
+  incomplete with the reason.
+
 **Duration.** The kit's README says about 40 minutes per run on 2 x T4. Hard upper bounds come from `contest.json`
 and `reference.json` (cell 5).
 
@@ -59,7 +74,11 @@ import urllib.error, urllib.request
 REPO_URL = "https://github.com/OWNER/soup-multi-lora.git"   # <- set
 COMMIT = "SET_THE_COMMIT_SHA"                              # <- set (pinned commit)
 LOCAL_SRC = None                                           # or "/kaggle/input/<dataset>/soup-multi-lora"
-PROFILES_TO_RUN = ["experimental", "stable"]               # each is one full official run (~40+ min)
+# Each is one full official run (~40+ min). Suggested order: the lowest-risk candidate first.
+PROFILES_TO_RUN = ["optimized-single", "adaptive-hybrid"]
+RAW_OUT = pathlib.Path("/tmp/harness-raw")   # kit results dir root (large outputs); NOT /kaggle/working
+MIN_FREE_GB = 8.0                            # per filesystem, checked before every run
+EVIDENCE_MAX_BYTES = 20 * 2**20              # per copied file; larger files are summarized, not copied
 FORCE_RERUN = False
 ISO_SEED = None        # None: the kit's default (4242). Set only to reproduce a specific isolation seed.
 PREWARM_MODEL_CACHE = True   # True: readiness is measured with a warm HF cache (record it; scoring may differ)
@@ -72,6 +91,15 @@ EXPECTED = {
     "experimental": {"profile": "experimental", "engine_mode": "shared", "max_active_adapters": 4,
                      "fast_extra_slots": 1, "shared_token_budget": 2048, "balance_margin_s": 2.0,
                      "shared_preemption": False},
+    # Phase 5 candidates (not validated by the official harness before these runs).
+    "optimized-single": {"profile": "optimized-single", "engine_mode": "single", "answer_only_logits": True,
+                         "batch_order": "deadline_count", "async_export": True, "startup_mode": "sequential"},
+    "optimized-shared": {"profile": "optimized-shared", "engine_mode": "shared", "max_active_adapters": 4,
+                         "share_policy": "greedy", "single_segment_fast_path": True, "answer_only_logits": True,
+                         "batch_order": "deadline_count", "async_export": True, "startup_mode": "sequential"},
+    "adaptive-hybrid": {"profile": "adaptive-hybrid", "engine_mode": "shared", "max_active_adapters": 4,
+                        "share_policy": "adaptive", "single_segment_fast_path": True, "answer_only_logits": True,
+                        "batch_order": "deadline_count", "async_export": True, "startup_mode": "sequential"},
 }
 assert set(PROFILES_TO_RUN) <= set(EXPECTED), PROFILES_TO_RUN
 
@@ -91,11 +119,12 @@ KIT_SHA256 = {
 
 SOL = pathlib.Path("/kaggle/working/solution")
 OUT = pathlib.Path("/kaggle/working/harness"); OUT.mkdir(parents=True, exist_ok=True)
+EVIDENCE = OUT / "evidence"; EVIDENCE.mkdir(exist_ok=True)
+RAW_OUT.mkdir(parents=True, exist_ok=True)
 STATE = OUT / "state.json"
 PRIVATE = pathlib.Path("/tmp/harness-private"); PRIVATE.mkdir(exist_ok=True)
 os.environ["HF_HOME"] = "/tmp/hf-home"          # one cache for the service, the harness and the eval
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-os.environ["PATH"] = os.path.dirname(sys.executable) + os.pathsep + os.environ["PATH"]  # harness calls `python`
 URL = "http://127.0.0.1:8000"
 _SECRETS: list[str] = []
 
@@ -147,6 +176,72 @@ def gpu_apps() -> list:
 def kit_dir() -> pathlib.Path:
     return pathlib.Path(load_state()["kit"]["dir"])
 
+""" + PY_BLOCK + COMMIT_BLOCK + r"""
+
+def free_gb(path) -> float:
+    return shutil.disk_usage(path).free / 2**30
+
+def space_report() -> dict:
+    paths = {"raw_out": RAW_OUT, "working": pathlib.Path("/kaggle/working"),
+             "hf_cache": pathlib.Path(os.environ["HF_HOME"]).parent, "tmp": pathlib.Path("/tmp")}
+    return {k: {"path": str(p), "free_gb": round(free_gb(p), 2), "dev": os.stat(p).st_dev} for k, p in paths.items()}
+
+def check_space() -> dict:
+    rep_ = space_report()
+    low = {k: v["free_gb"] for k, v in rep_.items() if v["free_gb"] < MIN_FREE_GB}
+    assert not low, f"not enough free space (< {MIN_FREE_GB} GB): {low}; clean up (cell 7d) before running"
+    return rep_
+
+def safe_rmtree(path) -> bool:
+    # Delete a raw run directory only if it really is a direct child of RAW_OUT (never a symlink).
+    p = pathlib.Path(path)
+    root = RAW_OUT.resolve()
+    if p.is_symlink() or not p.exists():
+        return False
+    rp = p.resolve()
+    if rp.parent != root or rp == root:
+        raise RuntimeError(f"refusing to delete {p}: not a run directory under {RAW_OUT}")
+    shutil.rmtree(rp)
+    return True
+
+SKIP_SUFFIXES = (".tar", ".safetensors", ".bin", ".pt", ".pth", ".gguf", ".zip")
+
+def compact_evidence(prof, run_dir) -> dict:
+    # Copy only small text/JSON outputs of one run; adapters, tars and weights are listed, never copied.
+    dest = EVIDENCE / prof
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    copied, skipped, total = [], [], 0
+    for f in sorted(pathlib.Path(run_dir).rglob("*")):
+        if not f.is_file() or f.is_symlink():
+            continue
+        rel = f.relative_to(run_dir)
+        size = f.stat().st_size
+        if f.suffix in SKIP_SUFFIXES:
+            skipped.append([rel.as_posix(), size])
+            continue
+        target = dest / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if size > EVIDENCE_MAX_BYTES:  # e.g. a long log: keep its tail only
+            with open(f, "rb") as src:
+                src.seek(size - EVIDENCE_MAX_BYTES)
+                target.with_name(target.name + ".tail").write_bytes(src.read())
+            skipped.append([rel.as_posix(), size, "tail kept"])
+        else:
+            shutil.copyfile(f, target)
+        copied.append(rel.as_posix())
+        total += min(size, EVIDENCE_MAX_BYTES)
+    (dest / "MANIFEST.json").write_text(json.dumps({"copied": copied, "not_copied": skipped}, indent=1))
+    return {"dir": str(dest), "files": len(copied), "bytes": total, "not_copied": len(skipped)}
+
+def zip_evidence() -> str:
+    base = OUT / "evidence"
+    tmp = shutil.make_archive(str(OUT / ".evidence-tmp"), "zip", root_dir=base)
+    final = OUT / "evidence.zip"
+    os.replace(tmp, final)
+    return str(final)
+
 log("config ready; stages so far:", list(load_state()))
 """)
 
@@ -161,9 +256,12 @@ assert not service_up(), "something already answers on :8000; stop it first (cel
 assert not gpu_apps(), f"GPU processes already running: {gpu_apps()}"
 for tool in ("bash", "curl", "setsid", "git"):
     assert shutil.which(tool), f"{tool} missing (run_stand.sh needs it)"
-py = shutil.which("python")
-assert py and os.path.realpath(py) == os.path.realpath(sys.executable), (py, sys.executable)
-save_stage("env", {"nvidia_smi": smi, "python": sys.version.split()[0], "python_path": py})
+py = shutil.which("python")  # checked against PY after the installs (cell 4, verify_path_python)
+space = check_space()
+log("free space:", {k: v["free_gb"] for k, v in space.items()})
+if space["raw_out"]["dev"] == space["working"]["dev"]:
+    log("WARNING: RAW_OUT is on the same filesystem as /kaggle/working; large outputs will share its quota")
+save_stage("env", {"nvidia_smi": smi, "python": sys.version.split()[0], "python_path": py, "space": space})
 """)
 
 code(r"""
@@ -176,7 +274,7 @@ if LOCAL_SRC:
     if SOL.exists():
         shutil.rmtree(SOL)
     shutil.copytree(LOCAL_SRC, SOL)
-elif SOL.exists() and head() and head().startswith(COMMIT):
+elif SOL.exists() and head() and commit_matches(head(), normalize_commit(COMMIT)):
     log("solution already at", head())
 else:
     if SOL.exists():
@@ -194,11 +292,11 @@ else:
                    GIT_CONFIG_VALUE_0=f"AUTHORIZATION: basic {basic}")
     try:
         sh(["git", "clone", "--quiet", REPO_URL, str(SOL)], timeout=300, env=env)
-        sh(["git", "-C", str(SOL), "checkout", "--quiet", COMMIT], timeout=60, env=env)
+        sh(["git", "-C", str(SOL), "checkout", "--quiet", normalize_commit(COMMIT)], timeout=60, env=env)
     finally:
         del env
         token = basic = None
-assert LOCAL_SRC or (head() or "").startswith(COMMIT), f"checked out {head()}, expected {COMMIT}"
+assert LOCAL_SRC or commit_matches(head(), normalize_commit(COMMIT)), f"checked out {head()}, expected {COMMIT}"
 assert (SOL / "run.sh").exists(), "run.sh missing: wrong commit?"
 dirty = sh(["git", "-C", str(SOL), "status", "--porcelain"], timeout=30, check=False).stdout.strip() if not LOCAL_SRC else "n/a"
 assert not dirty or LOCAL_SRC, f"solution checkout is not clean: {dirty[:500]}"
@@ -208,19 +306,20 @@ save_stage("repo", {"commit": head(), "local_src": bool(LOCAL_SRC)})
 code(r"""
 # Cell 4: dependencies as the kit README prescribes, plus the solution pins, and the model cache
 t0 = time.time()
-log("pip: harness dependency (kit README)"); sh([sys.executable, "-m", "pip", "install", "-q", "soup-cli[train]==0.78.0"], timeout=900)
+log("pip: harness dependency (kit README)"); sh([PY, "-m", "pip", "install", "-q", "soup-cli[train]==0.78.0"], timeout=900)
 log("pip: solution pins (run.sh installs them again; this only makes that step fast)")
-sh([sys.executable, "-m", "pip", "install", "-q", "-r", "requirements.txt", "-r", "requirements-gpu.txt"], timeout=900, cwd=SOL)
-sh([sys.executable, "-m", "pip", "uninstall", "-y", "-q", "torchao"], timeout=300, check=False)  # kit README
+sh([PY, "-m", "pip", "install", "-q", "-r", "requirements.txt", "-r", "requirements-gpu.txt"], timeout=900, cwd=SOL)
+sh([PY, "-m", "pip", "uninstall", "-y", "-q", "torchao"], timeout=300, check=False)  # kit README
 model_path = None
 if PREWARM_MODEL_CACHE:
     log("model download into", os.environ["HF_HOME"])
-    model_path = sh([sys.executable, "-c", "from huggingface_hub import snapshot_download as s; print(s('Qwen/Qwen3-0.6B'))"],
+    model_path = sh([PY, "-c", "from huggingface_hub import snapshot_download as s; print(s('Qwen/Qwen3-0.6B'))"],
                     timeout=900).stdout.strip().splitlines()[-1]
 keep = ("torch", "transformers", "peft", "trl", "accelerate", "safetensors", "tokenizers", "huggingface", "soup-cli",
         "fastapi", "uvicorn", "pydantic", "datasets")
-freeze = [l for l in sh([sys.executable, "-m", "pip", "freeze"], timeout=120).stdout.splitlines() if l.lower().startswith(keep)]
-ver = sh([sys.executable, "-c", "import torch; print(torch.__version__, torch.version.cuda)"], timeout=120).stdout.strip()
+freeze = [l for l in sh([PY, "-m", "pip", "freeze"], timeout=120).stdout.splitlines() if l.lower().startswith(keep)]
+ver = sh([PY, "-c", "import torch; print(torch.__version__, torch.version.cuda)"], timeout=120).stdout.strip()
+verify_path_python(required=True)  # the kit calls plain `python`
 save_stage("deps", {"packages": freeze, "torch_cuda": ver, "model_path": model_path, "prewarmed_cache": PREWARM_MODEL_CACHE,
                     "seconds": round(time.time() - t0, 1)})
 print("\n".join(freeze), "\n", ver)
@@ -264,15 +363,22 @@ code(r"""
 checked = {}
 for prof in PROFILES_TO_RUN:
     env = dict(os.environ, SOUP_PROFILE=prof)
-    out = sh([sys.executable, "-c", "import json; from src.core.config import Settings; "
-                                    "print(json.dumps(Settings.from_env().validate().public_config()))"],
-             timeout=120, cwd=SOL, env=env).stdout.strip().splitlines()[-1]
-    cfg = json.loads(out)
+    lines = sh([PY, "-c", "import json; from src.core.config import Settings; s = Settings.from_env().validate(); "
+                          "print(s.data_dir); print(json.dumps(s.public_config()))"],
+               timeout=120, cwd=SOL, env=env).stdout.strip().splitlines()
+    data_dir, cfg = pathlib.Path(lines[-2]), json.loads(lines[-1])
+    # The service's artifacts (one tar per job) must not land on /kaggle/working.
+    assert not str(data_dir.resolve()).startswith("/kaggle/working"), f"{prof}: data dir {data_dir} is on /kaggle/working"
+    probe = data_dir if data_dir.exists() else data_dir.parent
+    assert free_gb(probe) >= MIN_FREE_GB, f"{prof}: only {free_gb(probe):.1f} GB free for artifacts at {probe}"
+    cfg["_data_dir"] = str(data_dir)
     diff = {k: (cfg.get(k), v) for k, v in EXPECTED[prof].items() if cfg.get(k) != v}
     assert not diff, f"{prof}: effective config differs from EXPECTED: {diff}"
     checked[prof] = cfg
-    log(prof, "->", {k: cfg[k] for k in ("engine_mode", "max_active_adapters", "fast_extra_slots",
-                                         "shared_token_budget", "balance_margin_s", "shared_preemption")})
+    log(prof, "->", {k: cfg.get(k) for k in ("engine_mode", "max_active_adapters", "fast_extra_slots",
+                                             "shared_token_budget", "balance_margin_s", "shared_preemption",
+                                             "answer_only_logits", "batch_order", "share_policy", "async_export",
+                                             "single_segment_fast_path", "startup_mode")})
 save_stage("profiles_offline", {"configs": checked})
 """)
 
@@ -281,7 +387,8 @@ md(r"""
 Cell 7a defines the helpers. For each profile, cell 7 launches the kit's `run_stand.sh` detached, with `SOUP_PROFILE` in its environment.
 - A light watcher polls `GET /v1/stats` every 30 s. It checks the live `config` against `EXPECTED` once, aborting at once on a mismatch, and keeps the last aggregate snapshot.
 - The run is bounded by the cell 5 limit. After it ends, the cell checks that the service is gone and the GPUs are free.
-- The kit's own outputs (`drive/`, `iso/`, `score.md`, logs) stay in `/kaggle/working/harness/<profile>/`.
+- The kit's own outputs (`drive/`, `iso/`, `score.md`, logs) are written to `RAW_OUT/<profile>/` (not `/kaggle/working`).
+  Compact evidence is copied to `/kaggle/working/harness/evidence/<profile>/` and zipped after every run.
 """)
 
 code(r"""
@@ -350,14 +457,23 @@ def collect(run_dir):
 
 def finalize(prof, t0, rc, aborted, watcher):
     # Stop leftovers, verify GPUs and kit, and record the kit's own outputs for one profile.
-    run_dir = OUT / prof
+    run_dir = RAW_OUT / prof
     stop_stray_service()
     freed = wait_gpus_free(120)
     res = collect(run_dir)
     kit_after = verify_kit(kit_dir())
     score = res.get("drive/score.json") or {}
     drive = res.get("drive/drive.json") or {}
+    complete = rc == 0 and not aborted and res.get("drive/score.json") is not None
+    why = None if complete else (aborted or (f"exit {rc}" if rc not in (0, None) else None)
+                                 or ("no drive/score.json" if res.get("drive/score.json") is None else "unknown"))
+    evidence = compact_evidence(prof, run_dir) if run_dir.exists() else None
+    st0 = load_state()
     save_stage(f"run:{prof}", {
+        "complete": complete, "incomplete_reason": why,
+        "commit": st0.get("repo", {}).get("commit"), "packages": st0.get("deps", {}).get("packages"),
+        "offline_config": st0.get("profiles_offline", {}).get("configs", {}).get(prof),
+        "space_after": space_report(), "evidence": evidence,
         "returncode": rc, "aborted": aborted, "seconds": round(time.time() - t0, 1),
         "ready_txt": res["ready.txt"],
         "live_config": watcher.config if watcher else None, "live_config_ok": watcher.config_ok if watcher else None,
@@ -372,18 +488,47 @@ def finalize(prof, t0, rc, aborted, watcher):
         "gpus_freed": freed, "kit_unchanged": not kit_after[1] and not kit_after[2],
         "run_dir": str(run_dir)})
     (PRIVATE / "harness.json").unlink(missing_ok=True)
+    log("evidence:", zip_evidence(), "| complete:", complete, "" if complete else f"({why})")
     print(res["score.md"] or "(no score.md: see run_stand.console.log and solution.log)")
     assert freed, f"GPU processes still present after the run: {gpu_apps()}"
     assert not kit_after[1] and not kit_after[2], "the harness kit changed during the run"
 
+def live_harness() -> list:
+    # Any run_stand.sh still alive (ours from before a kernel restart, or a duplicate). Its results
+    # directory is in use: it must never be renamed, overwritten or deleted.
+    p = sh(["pgrep", "-f", "run_stand.sh"], timeout=30, check=False)
+    pids = [int(x) for x in p.stdout.split() if int(x) != os.getpid()]
+    info = json.loads((PRIVATE / "harness.json").read_text()) if (PRIVATE / "harness.json").exists() else None
+    if info:
+        try:
+            os.kill(info["pid"], 0)
+            pids.append(info["pid"])
+        except ProcessLookupError:
+            pass
+    return sorted(set(pids))
+
 def run_profile(prof):
-    run_dir = OUT / prof
+    run_dir = RAW_OUT / prof
+    busy = live_harness()
+    if busy:
+        raise RuntimeError(f"a harness run is still active (pids {busy}); re-attach with cell 7b or abort it "
+                           "with cell 7c. Nothing was started, renamed or deleted.")
     if run_dir.exists():
-        shutil.move(str(run_dir), str(OUT / f"{prof}.previous-{int(time.time())}"))
+        # Never copy a previous run. Its evidence is recorded by finalize(); if it is not, keep it
+        # aside by a rename on the same filesystem (no copy) and record that.
+        if f"run:{prof}" in load_state():
+            safe_rmtree(run_dir)
+        else:
+            aside = RAW_OUT / f"{prof}.unrecorded-{int(time.time())}"
+            os.rename(run_dir, aside)
+            save_stage(f"unrecorded:{prof}", {"moved_to": str(aside), "evidence": compact_evidence(f"{prof}.unrecorded", aside)})
+    space = check_space()
+    save_stage(f"space_before:{prof}", space)
     run_dir.mkdir(parents=True)
     env = dict(os.environ, SOUP_PROFILE=prof)
     if ISO_SEED is not None:
         env["ISO_SEED"] = str(ISO_SEED)
+    env["PYTHON"] = PY  # run.sh uses the verified interpreter (also first on PATH as `python`)
     for k in ("SOUP_SKIP_INSTALL", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
         env.pop(k, None)  # run.sh decides installation and offline mode itself
     assert not service_up() and wait_gpus_free(10), "GPUs or :8000 busy before the run"
@@ -463,6 +608,20 @@ log("service up:", service_up(), "| GPU processes:", gpu_apps() or "none")
 """)
 
 code(r"""
+# Cell 7d: free space: delete raw run directories whose evidence is already recorded (path-checked; safe any time)
+st_ = load_state()
+for d in sorted(RAW_OUT.iterdir()) if RAW_OUT.exists() else []:
+    prof = d.name.split(".")[0]
+    recorded = f"run:{prof}" in st_ and (st_[f"run:{prof}"].get("evidence") or {}).get("dir")
+    if d.is_dir() and (recorded or ".unrecorded-" in d.name):
+        log("deleting", d, "(evidence recorded)" if recorded else "(unrecorded copy; evidence saved)")
+        safe_rmtree(d)
+    else:
+        log("keeping", d, "(no recorded evidence)")
+log("free space:", {k: v["free_gb"] for k, v in space_report().items()})
+""")
+
+code(r"""
 # Cell 8: summary of every recorded run (copied from the kit's own outputs; nothing computed here)
 st_ = load_state()
 (OUT.parent / "harness_results.json").write_text(json.dumps(st_, indent=1, default=str))
@@ -471,6 +630,7 @@ for prof in EXPECTED:
     r = st_.get(f"run:{prof}")
     if not r:
         continue
+    print(f"== {prof}: complete={r.get('complete')} ({r.get('incomplete_reason')}) commit={(r.get('commit') or '')[:12]}")
     print(f"== {prof}: score={r['score']} passed={r['passed']} gates={r['gates']} aborted={r['aborted']} "
           f"live_config_ok={r['live_config_ok']} kit_unchanged={r['kit_unchanged']} ({r['seconds']} s)")
     print("   ratios:", r["ratios"])
@@ -482,7 +642,7 @@ for prof in EXPECTED:
     q = r["quality"] or {}
     print("   quality pass:", q.get("pass"), {n: (v.get("mean_delta"), v.get("max_delta")) for n, v in (q.get("by_scenario") or {}).items()})
     print("   isolation:", r["isolation"])
-log("results:", OUT.parent / "harness_results.json", "| raw outputs:", OUT)
+log("results:", OUT.parent / "harness_results.json", "| evidence:", OUT / "evidence.zip", "| raw outputs:", RAW_OUT)
 """)
 
 nb = {"cells": cells, "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},

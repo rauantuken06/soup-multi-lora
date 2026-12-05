@@ -168,11 +168,11 @@ def test_failure_while_handling_a_finished_job_never_leaves_jobs_running(tmp_pat
         real = worker._finish
         calls = {"n": 0}
 
-        def finish_crash_once(job):
+        def finish_crash_once(job, *rest):
             calls["n"] += 1
             if calls["n"] == 1:
                 raise OSError("disk full")
-            return real(job)
+            return real(job, *rest)
 
         worker._finish = finish_crash_once
         first = post(c, body(1, n=4, bs=2))

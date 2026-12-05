@@ -1,4 +1,4 @@
-# Architecture (Phases 2–4)
+# Architecture (Phases 2–5)
 
 > Status legend: **implemented** = code exists; **CPU-verified** = covered by the local test suite; **GPU-unverified** = needs the Kaggle smoke notebook (`notebooks/phase2_smoke.ipynb`) before it can be claimed.
 
@@ -178,3 +178,29 @@ Used when the engine supports sessions (shared profiles); `stable` keeps the Pha
 - `src.main:app` always uses `engine.factory.build_production_engine`. With the GPU stack installed it builds `GpuTrainingEngine`; otherwise it builds `UnavailableEngine` (as on the local dev machine). In that case, and whenever a device fails to start, `/v1/stats` and `POST` return 503, no workers start, and no adapter can be produced.
 - GPU integration tests live in `tests/gpu/`, carry the `gpu` marker and are **deselected** unless `--run-gpu` is given. The summary prints how many were not run. With `--run-gpu`, missing CUDA is a failure, not a skip.
 - The `FakeEngine` lives only in `tests/fakes.py`. A test parses every module under `src/` and fails if any of them imports `tests` or mentions `FakeEngine`.
+
+## Phase 5 additions (implemented, CPU-tested; GPU-unverified)
+
+Every item is a setting; `stable`, `conservative-shared` and `experimental` keep the Phase 4 values.
+
+**Completion path** (`src/workers/completion.py`, `src/adapters/store.py`, `src/adapters/export.py`):
+`engine.train` → (optional) deferred export closure → `Completer` → `ArtifactStore.publish` → `package_adapter` → `Job.mark_done`.
+- `package_adapter` validates the adapter files, checks free space against the reserve, writes a temporary tar, fsyncs it, re-reads it to verify, then `os.replace`s it into place and fsyncs the directory.
+- A job is `done` only after that returns. Any failure marks the job `failed` with a classified reason; no job is left `running`.
+- With `async_export`, the GPU thread only takes a CPU copy of the adapter. A bounded writer thread per worker does the file work in submission order.
+
+**Startup** (`GpuTrainingEngine.start`, `StartupPolicy`):
+- In sequential mode, all CUDA contexts are created on the startup thread first. Each device is then loaded, warmed up and health-checked in turn.
+- A failed device is closed and retried until the retry count or the deadline runs out, then the engine fails fast. The engine is ready only if every device is.
+- `src/main.py` can turn a failed startup into process exit code 3, and `run.sh` restarts the process a bounded number of times.
+
+**Loss** (`src/engine/loss.py`, `src/engine/supervision.py`): there are two implementations of the same objective. `full_logits_ce` is the reference and unchanged. `answer_only_ce` gathers hidden states at the supervised positions before `lm_head`. Both the single trainer and the shared backend call `segment_ce`. `supervision` is torch-free.
+
+**Adaptive sharing** (`shared_plan.SharePolicy`, `shared_plan.PassCostModel`, `shared_core`):
+- Sharing changes only which rows go into which physical pass. Per-job normalization, staging, commits and AdamW are untouched, so exactness holds for any mix of shared and single passes. The CPU exact backend checks this.
+- The planner bounds the leader's slowdown using a pass-cost model learned from measured pass times.
+- Admission (`PoolAdmissionView.slot_reason`) keeps large batch jobs out of busy pools. The scheduler stops later batch jobs from overtaking them (`behind_large`).
+
+**Ordering** (`src/scheduler/ordering.py`): `deadline_count` uses Moore-Hodgson over the batch queue with m machines and an aging guard. It is used for the queue (`next_job`/`admit`) and for the order inside a pool. Inputs are only the service's own estimates and deadlines.
+
+**Instrumentation:** `PhaseTimer` records CUDA events per phase when `SOUP_PROFILE_TIMING` is set. Otherwise it is a no-op.

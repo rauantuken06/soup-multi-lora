@@ -37,6 +37,21 @@ class LoadedRuntime:
     def warmup(self) -> None:
         pass
 
+    def close(self) -> None:  # engine.stop() closes runtimes (Phase 5); the session fixture owns these
+        pass
+
+    def train(self, job, ctx, resume):
+        """Single-engine path with the overridden settings (answer-only logits, async export)."""
+        if not self.overrides:
+            return self.rt.train(job, ctx, resume)
+        old_settings, old_answer_only = self.rt.settings, self.rt.trainer.answer_only
+        self.rt.settings = old_settings.with_overrides(**self.overrides)
+        self.rt.trainer.answer_only = self.rt.settings.answer_only_logits
+        try:
+            return self.rt.train(job, ctx, resume)
+        finally:
+            self.rt.settings, self.rt.trainer.answer_only = old_settings, old_answer_only
+
     def shared_session(self):
         old = self.rt.settings
         self.rt.settings = old.with_overrides(**self.overrides) if self.overrides else old

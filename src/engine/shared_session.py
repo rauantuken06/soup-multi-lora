@@ -69,6 +69,8 @@ class SessionReport:
     overflowed: int = 0
     fallback: bool = False
     seconds: float = 0.0
+    # job id -> deferred PEFT writer (async export); absent = files already in the staging dir
+    exports: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -91,8 +93,12 @@ class SharedSession:
         core_config: CoreConfig,
         memory: Optional[MemoryModel] = None,
         loss_scale: LossScaleConfig = LossScaleConfig(),
+        deferred_export: bool = False,
     ) -> None:
         self.device = device
+        # Async export: copy the finished adapter to the CPU here and let the worker's
+        # writer thread write the files (``SessionReport.exports``).
+        self.deferred_export = deferred_export and hasattr(slots, "prepare_export")
         self.slots = slots
         self.encoder = encoder
         self.memory = memory
@@ -169,7 +175,10 @@ class SharedSession:
         for key in rep.finished:
             job, ctx = self._jobs.pop(key)
             try:
-                self.slots.export(key, job, ctx.output_dir)
+                if self.deferred_export:
+                    out.exports[job.id] = self.slots.prepare_export(key, job)  # type: ignore[attr-defined]
+                else:
+                    self.slots.export(key, job, ctx.output_dir)
             except Exception as exc:
                 log.exception("adapter export failed on %s", self.device)
                 out.failed.append((job, type(exc).__name__))
@@ -232,4 +241,5 @@ class SharedSession:
             "token_budget": self.core.cfg.token_budget,
             "effective_token_budget": self.core.effective_budget(),
             **self.core.stats.as_dict(),
+            **self.core.share_stats(),
         }

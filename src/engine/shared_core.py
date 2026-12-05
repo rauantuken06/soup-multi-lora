@@ -47,7 +47,7 @@ from typing import Callable, Iterable, Optional, Protocol, Sequence
 
 from src.engine.batching import StepPlan, TrainCursor
 from src.engine.formatting import EncodedExample
-from src.engine.shared_plan import BatchPlan, Candidate, PendingRow, plan_batch
+from src.engine.shared_plan import BatchPlan, Candidate, PassCostModel, PendingRow, SharePolicy, plan_batch
 
 log = logging.getLogger(__name__)
 
@@ -136,6 +136,7 @@ class JobProgress:
     accepted_targets: int = 0
     overflow_retries: int = 0
     finished: bool = False
+    idle_passes: int = 0  # consecutive passes with pending rows but no row planned
 
     def start_step(self) -> None:
         st = self.state
@@ -212,6 +213,9 @@ class CoreStats:
     jobs_failed: int = 0
     jobs_finished: int = 0
     pass_seconds: float = 0.0
+    # Phase 5 adaptive sharing and fairness
+    share_rejected_rows: int = 0  # rows that fit the budget but were left out (sharing would not pay)
+    starvation_promotions: int = 0  # passes led by a job promoted for having been idle too long
 
     def as_dict(self) -> dict:
         d = dict(self.__dict__)
@@ -219,6 +223,8 @@ class CoreStats:
         d["mean_jobs_per_pass"] = round(self.segments / done, 4)
         d["mean_rows_per_pass"] = round(self.rows / done, 4)
         d["padding_ratio"] = round(1.0 - self.real_tokens / self.padded_tokens, 4) if self.padded_tokens else 0.0
+        d["padding_amplification"] = round(self.padded_tokens / self.real_tokens, 4) if self.real_tokens else 0.0
+        d["single_job_passes"] = self.backward_passes - self.multi_job_passes
         d["pass_seconds"] = round(self.pass_seconds, 4)
         return d
 
@@ -232,10 +238,20 @@ class CoreConfig:
     oom_cooldown_passes: int = 50
     overflow_policy: str = "isolate"  # or "replay"
     single_job_fallback: bool = True
+    # Phase 5: "greedy" (Phase 3 planner) or "adaptive" (shared_plan.SharePolicy).
+    share_policy: str = "greedy"
+    max_leader_slowdown: float = 0.5
+    overhead_tokens: float = 1024.0  # prior for the fixed per-pass cost (padded tokens)
+    cost_learning: bool = True  # re-estimate overhead_tokens from measured pass times
+    starvation_passes: int = 0  # 0 = off; else a job idle this many passes leads the next one
 
     def __post_init__(self) -> None:
         if self.overflow_policy not in ("isolate", "replay"):
             raise ValueError("overflow_policy must be 'isolate' or 'replay'")
+        if self.share_policy not in ("greedy", "adaptive"):
+            raise ValueError("share_policy must be 'greedy' or 'adaptive'")
+        if self.max_leader_slowdown < 0 or self.overhead_tokens < 0 or self.starvation_passes < 0:
+            raise ValueError("share parameters must be >= 0")
         if self.token_budget < 1 or not 1 <= self.min_retry_budget <= self.token_budget:
             raise ValueError("invalid token budgets")
         if self.max_oom_retries < 0 or self.oom_cooldown_passes < 0:
@@ -256,6 +272,7 @@ class SharedTrainerCore:
         self._reduced_budget: Optional[int] = None
         self._cooldown = 0
         self.stats = CoreStats()
+        self.cost = PassCostModel(config.overhead_tokens)
 
     # ------------------------------------------------------------ pool management
     def add_job(
@@ -319,11 +336,23 @@ class SharedTrainerCore:
         t0 = self._clock()
         keys = [k for k in dict.fromkeys(order) if k in self._jobs]
         keys += [k for k in self._jobs if k not in keys]
+        if self.cfg.starvation_passes > 0:  # fairness: a job left out too long leads this pass
+            starved = [k for k in keys if self._jobs[k].idle_passes >= self.cfg.starvation_passes]
+            if starved:
+                starved.sort(key=lambda k: -self._jobs[k].idle_passes)
+                if self._live(keys)[:1] != starved[:1]:
+                    self.stats.starvation_promotions += 1
+                keys = starved + [k for k in keys if k not in starved]
         if self._cooldown > 0:
             self._cooldown -= 1
             if self._cooldown == 0:
                 self._reduced_budget = None
         self._attempt(keys, self.effective_budget(), report, allow_fallback=True)
+        planned = {k for plan in report.plans for k in plan.keys}
+        for k in keys:
+            job = self._jobs.get(k)
+            if job is not None and not job.finished:
+                job.idle_passes = 0 if k in planned or not job.pending else job.idle_passes + 1
         if commit:
             self._commit_ready(report)
         report.seconds = self._clock() - t0
@@ -344,14 +373,17 @@ class SharedTrainerCore:
         oom = 0
         while True:
             live = self._live(keys)
-            plan = plan_batch([self._jobs[k].candidate() for k in live], budget)
+            plan = plan_batch([self._jobs[k].candidate() for k in live], budget, share=self.share_policy())
             if plan is None:
                 return
             self.stats.forward_passes += 1
             failure: Optional[str] = None
             try:
+                t0 = self._clock()
                 outcomes = self.backend.run_pass(self._pass_input(plan))
                 self._check_outcomes(plan, outcomes)
+                if self.cfg.cost_learning:
+                    self.cost.observe(plan.padded_tokens, self._clock() - t0)
             except PassOutOfMemory:
                 failure = "oom"
             except Exception as exc:  # unexpected: nothing from this pass may be kept
@@ -392,6 +424,18 @@ class SharedTrainerCore:
             self._apply(plan, outcomes, report)
             return
 
+    def share_policy(self) -> Optional[SharePolicy]:
+        if self.cfg.share_policy != "adaptive":
+            return None
+        overhead = self.cost.overhead_tokens() if self.cfg.cost_learning else self.cfg.overhead_tokens
+        return SharePolicy(overhead, self.cfg.max_leader_slowdown)
+
+    def share_stats(self) -> dict:
+        pol = self.share_policy()
+        return {"share_policy": self.cfg.share_policy,
+                "overhead_tokens_estimate": round(pol.overhead_tokens, 1) if pol is not None else None,
+                "cost_samples": self.cost.samples}
+
     def _check_outcomes(self, plan: BatchPlan, outcomes: dict[str, SegmentOutcome]) -> None:
         if set(outcomes) != set(plan.keys):
             raise RuntimeError("backend returned outcomes for a different set of jobs")
@@ -409,6 +453,7 @@ class SharedTrainerCore:
         s.rows += plan.rows
         s.real_tokens += plan.real_tokens
         s.padded_tokens += plan.padded_tokens
+        s.share_rejected_rows += plan.share_rejected_rows
         report.plans.append(plan)
 
         bad_loss = [g.key for g in plan.segments if not math.isfinite(outcomes[g.key].loss_sum)]

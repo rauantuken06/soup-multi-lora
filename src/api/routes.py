@@ -107,5 +107,6 @@ def get_stats(request: Request):
         "engine_stats": svc.engine.stats(),
         "workers_stats": svc.pool.stats(),
         "estimator": {"seconds_per_token": svc.estimator.seconds_per_token()},
+        "artifacts": svc.store.stats(),
         "config": svc.settings.public_config(),
     }
