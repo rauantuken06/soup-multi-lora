@@ -160,3 +160,26 @@ def test_single_engine_estimator_learning_only_for_deadline_count(tmp_path, orde
     w = GpuWorker(0, "cuda:0", None, Scheduler(s, LinearWorkEstimator(s)), s, estimator=est)
     w._observe(1000, 2.0)
     assert bool(est.seen) is learns
+
+
+def test_production_profile_is_what_run_sh_gets_without_any_soup_variable(monkeypatch):
+    """The organizers run `bash run.sh` on a clean machine: no SOUP_* variable is set there."""
+    import os
+
+    from src.core import config
+
+    for k in [k for k in os.environ if k.startswith("SOUP_")]:
+        monkeypatch.delenv(k)
+    assert config.PRODUCTION_PROFILE in config.PROFILES
+    s = Settings.from_env()
+    assert s.profile == config.PRODUCTION_PROFILE
+    for k, v in config.PROFILES[config.PRODUCTION_PROFILE].items():
+        assert getattr(s, k) == v, k
+
+
+def test_run_sh_sets_no_profile():
+    """run.sh must not override the production profile (the code constant is the single source)."""
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[1] / "run.sh").read_text(encoding="utf-8")
+    assert "SOUP_PROFILE" not in text

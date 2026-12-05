@@ -16,6 +16,12 @@ from pathlib import Path
 
 BASE_MODEL_ID = "Qwen/Qwen3-0.6B"
 
+# The profile `bash run.sh` runs when SOUP_PROFILE is not set: the organizers' clean machine
+# sets no SOUP_* variable, so this constant *is* the submitted configuration. It changes only on
+# a release commit, and stays only if that commit's official harness run passes every gate
+# (docs/progress.md, docs/submission.md).
+PRODUCTION_PROFILE = "stable"
+
 ALLOWED_TARGET_MODULES: tuple[str, ...] = (
     "q_proj",
     "k_proj",
@@ -281,7 +287,7 @@ class Settings:
     @classmethod
     def from_env(cls) -> "Settings":
         """Defaults <- profile (SOUP_PROFILE) <- individual SOUP_* variables."""
-        profile = _env_str("SOUP_PROFILE", "stable")
+        profile = _env_str("SOUP_PROFILE", PRODUCTION_PROFILE)
         if profile not in PROFILES:
             raise ValueError(f"SOUP_PROFILE must be one of {sorted(PROFILES)}")
         d = cls(profile=profile, **PROFILES[profile])
