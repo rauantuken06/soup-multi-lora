@@ -20,7 +20,7 @@ BASE_MODEL_ID = "Qwen/Qwen3-0.6B"
 # sets no SOUP_* variable, so this constant *is* the submitted configuration. It changes only on
 # a release commit, and stays only if that commit's official harness run passes every gate
 # (docs/progress.md, docs/submission.md).
-PRODUCTION_PROFILE = "stable"
+PRODUCTION_PROFILE = "adaptive-hybrid"
 
 ALLOWED_TARGET_MODULES: tuple[str, ...] = (
     "q_proj",
