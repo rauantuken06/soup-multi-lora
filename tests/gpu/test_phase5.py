@@ -260,7 +260,7 @@ def test_answer_only_training_run_tracks_reference(runtimes, tmp_path):
             run(rt, job, tmp_path / label, losses=losses[label])
         finally:
             rt.trainer.answer_only = old
-        files[label] = load_tensors(tmp_path / label / "adapter_model.safetensors")
+        files[label] = load_tensors(tmp_path / label)
     diffs = [abs(a - b) / abs(a) for a, b in zip(losses["full"], losses["answer_only"])]
     keys = sorted(files["full"])
     assert keys == sorted(files["answer_only"])
@@ -285,6 +285,8 @@ def test_deferred_export_matches_synchronous_export(runtimes, tmp_path):
     job = make(60, n=8, bs=4)
     st = rt.new_job_state(job)
     perturb_b(st, 3)
+    (tmp_path / "sync").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "async").mkdir(parents=True, exist_ok=True)
     write_peft_adapter(st.adapter, job, rt.settings.model_id, tmp_path / "sync")
     export = deferred_peft_export(st.adapter, job, rt.settings.model_id)
     with torch.no_grad():  # later GPU updates must not leak into the snapshot
