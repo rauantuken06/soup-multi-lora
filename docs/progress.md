@@ -423,3 +423,8 @@ The organizers' hidden-seed scoring run is separate, and its result is unknown.
 
 Development stopped here. `feat/phase5-optimization` keeps `PRODUCTION_PROFILE = "stable"`. The submitted
 code is the release commit above, which differs from `7a316a0` only in that constant.
+
+**Consolidation:** `main` merges `feat/phase5-optimization` (code, notebooks, docs) and `release/adaptive-hybrid`
+(the validated commit). Its production code (`src/`, `run.sh`, requirements files) is identical to `acb872d`, so
+`main`'s production default is `adaptive-hybrid`. `feat/phase5-optimization` itself still has `stable`.
+`release/optimized-single` is kept but not merged.
