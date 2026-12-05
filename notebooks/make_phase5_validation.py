@@ -239,6 +239,7 @@ ver = sh([PY, "-c", "import torch; print(torch.__version__, torch.version.cuda)"
 data_dir = pathlib.Path(sh([PY, "-c", "from src.core.config import Settings; print(Settings.from_env().data_dir)"],
                           timeout=120, cwd=SOL).stdout.strip().splitlines()[-1])
 assert not str(data_dir.resolve()).startswith("/kaggle/working"), f"service data dir {data_dir} is on /kaggle/working"
+verify_path_python(required=False)  # recorded only: this notebook passes PY explicitly
 save_stage("deps", {"model_path": mp, "packages": freeze, "torch_cuda": ver, "python": PY, "data_dir": str(data_dir),
                     "seconds": round(time.time() - t0, 1)})
 print("\n".join(freeze), "\n", ver)

@@ -106,17 +106,27 @@ def test_commit_helpers_strip_and_compare_in_full():
         ns["normalize_commit"]("SET_THE_COMMIT_SHA")
 
 
-def test_python_shim_never_points_into_itself():
+def test_no_python_shim_only_explicit_interpreter():
+    """Shim wrappers re-entered `python` through PATH and hung on Kaggle (cell 1 timeout): none left."""
     src = _blocks()["py"]
-    assert "symlink_to" not in src  # exec scripts with an absolute target, not links
-    assert "_in_pybin(c)" in src and "_in_pybin(rec[\"path\"])" in src
-    assert src.index('os.environ["PATH"] = os.pathsep.join(') < src.index("def resolve_python")
+    assert "symlink_to" not in src and "install_python_shim" not in src and "#!/bin/sh" not in src
+    assert 'os.environ["PYTHON"] = PY' in src
+    # PATH is only ever reduced (old shim dir removed), never prepended to.
+    assert src.count('os.environ["PATH"] =') == 1
+    assert "if d and d.rstrip(\"/\") != OLD_PYBIN" in src and "shutil.rmtree(OLD_PYBIN" in src
+
+
+def test_submission_verifies_the_harness_python_after_installing(notebook):
+    src = "\n".join(_code(notebook))
+    assert src.index("verify_path_python(required=True)") >src.index('"soup-cli[train]==0.78.0"')
+    assert src.index("verify_path_python(required=True)") < src.index('["bash", str(KIT / "run_stand.sh")')
 
 
 @pytest.mark.parametrize("name", ["harness_run.ipynb", "phase5_validation.ipynb"])
 def test_generated_notebooks_use_the_shared_blocks(name):
     src = "\n".join(_code(json.loads((NOTEBOOKS / name).read_text(encoding="utf-8"))))
-    assert "def install_python_shim" in src and "def normalize_commit" in src
+    assert "def verify_path_python" in src and "def normalize_commit" in src
+    assert "install_python_shim" not in src
     assert "link.symlink_to(PY)" not in src
 
 

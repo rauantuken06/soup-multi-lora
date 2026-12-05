@@ -2,12 +2,12 @@
 
 Kept here so every Kaggle notebook uses the same fixed versions of:
 
-* ``PY_BLOCK``: choose one verified interpreter (imports torch, sees 2 CUDA devices, has pip)
-  and expose it as ``python``/``python3``/``pip`` through ``/tmp/soup-pybin``. The shim holds
-  small ``exec`` scripts that point at an absolute interpreter path that is never inside the
-  shim directory, and the shim is removed from ``PATH`` before anything is resolved. The old
-  version symlinked ``python`` to whatever ``shutil.which("python")`` returned; on a rerun that
-  was the shim itself, which made ``python`` a link to itself.
+* ``PY_BLOCK``: choose one verified interpreter (imports torch, sees 2 CUDA devices, has pip),
+  pass it explicitly to every subprocess and to run.sh (``PYTHON``). There is no shim: wrappers in
+  ``/tmp/soup-pybin`` re-entered ``python`` through PATH and hung on Kaggle (a symlink loop in the
+  first version, a 120 s timeout in the second). The old shim directory is removed from PATH and
+  deleted. ``verify_path_python`` checks that the unmodified PATH's ``python`` (what the kit's
+  ``run_stand.sh`` calls) is a CUDA interpreter in the same environment as ``PY``.
 * ``PARSE_PYTEST_BLOCK``: read only pytest's final summary line (``N passed ... in Xs``), not
   any line that happens to contain "failed" or "error" (test names and measurements do).
 * ``normalize_commit`` (in ``COMMIT_BLOCK``): commit hashes are stripped of whitespace and
@@ -18,29 +18,25 @@ The blocks need ``os``, ``pathlib``, ``re``, ``shutil``, ``subprocess``, ``sys``
 """
 
 PY_BLOCK = r'''
-# ---- one verified Python interpreter for everything (pip, pytest, run.sh, the kit's `python`) ----
-# Kaggle kernels have run as /usr/bin/python3 while the GPU stack lives in /usr/local/bin/python.
-# The interpreter is chosen once (it must import torch, see 2 CUDA devices and have pip) and is
-# exposed as `python`, `python3` and `pip` through exec scripts in PYBIN, first on PATH. PYBIN is
-# taken off PATH before resolving, and a candidate inside PYBIN is never chosen, so the shim can
-# never point at itself (the recursive-wrapper bug of the first Phase 5 runs).
-PYBIN = pathlib.Path("/tmp/soup-pybin")
-
-def _in_pybin(p) -> bool:
-    try:
-        q = pathlib.Path(p)
-        return q.parent == PYBIN or q.resolve().parent == PYBIN.resolve()
-    except OSError:
-        return True
-
+# ---- one verified Python interpreter; no shim, no wrapper ----
+# Kaggle kernels have run as /usr/bin/python3 while the GPU stack is reached through /usr/local/bin/python.
+# Every pip/pytest/config subprocess passes PY explicitly, and run.sh gets it as PYTHON. PATH is never
+# modified, except that the old /tmp/soup-pybin shim (whose wrappers re-entered `python` through PATH and
+# hung) is taken off PATH and deleted. The kit's run_stand.sh calls plain `python`: verify_path_python()
+# checks that it resolves to a CUDA interpreter in the same environment as PY (same sys.prefix), so the
+# packages installed with PY are the ones the unmodified harness uses.
+OLD_PYBIN = "/tmp/soup-pybin"
 os.environ["PATH"] = os.pathsep.join(
-    d for d in os.environ.get("PATH", "").split(os.pathsep) if d and d.rstrip("/") != str(PYBIN))
+    d for d in os.environ.get("PATH", "").split(os.pathsep) if d and d.rstrip("/") != OLD_PYBIN)
+shutil.rmtree(OLD_PYBIN, ignore_errors=True)
 
-def _probe_python(py):
-    code_ = ("import json, sys, torch, pip; print(json.dumps({'executable': sys.executable, "
-             "'torch': torch.__version__, 'cuda': torch.version.cuda, 'cuda_devices': torch.cuda.device_count()}))")
+_PROBE = ("import json, sys, torch; print(json.dumps({'executable': sys.executable, 'prefix': sys.prefix, "
+          "'torch': torch.__version__, 'torch_file': torch.__file__, 'cuda': torch.version.cuda, "
+          "'cuda_devices': torch.cuda.device_count()}))")
+
+def _probe_python(py, timeout=300):
     try:
-        p = subprocess.run([py, "-c", code_], capture_output=True, text=True, timeout=300)
+        p = subprocess.run([py, "-c", _PROBE], capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as e:
         return {"ok": False, "error": type(e).__name__}
     if p.returncode != 0:
@@ -51,49 +47,55 @@ def _probe_python(py):
         return {"ok": False, "error": "unparseable probe output"}
     return {"ok": info["cuda_devices"] >= 2 and bool(info["cuda"]), **info}
 
+def _has_pip(py) -> bool:
+    try:
+        return subprocess.run([py] + ["-m", "pip", "--version"], capture_output=True, text=True, timeout=120).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
 def resolve_python() -> str:
     rec = load_state().get("python")
-    if rec and os.path.isfile(rec["path"]) and not _in_pybin(rec["path"]):
+    if rec and os.path.isfile(rec["path"]) and not rec["path"].startswith(OLD_PYBIN):
         return rec["path"]
     candidates = [os.environ.get("SOUP_PYTHON"), "/usr/local/bin/python", "/usr/local/bin/python3",
                   shutil.which("python"), shutil.which("python3"), sys.executable]
     tried, seen = {}, set()
     for c in candidates:
-        if not c or not os.path.isfile(c) or _in_pybin(c):
+        if not c or not os.path.isfile(c) or c.startswith(OLD_PYBIN):
             continue
         c = os.path.abspath(c)
-        if os.path.realpath(c) in seen:
+        if c in seen:
             continue
-        seen.add(os.path.realpath(c))
+        seen.add(c)
         tried[c] = _probe_python(c)
-        if tried[c]["ok"]:
-            save_stage("python", {"path": c, "realpath": os.path.realpath(c), "kernel": sys.executable,
-                                  **tried[c], "tried": tried})
+        if tried[c]["ok"] and _has_pip(c):
+            save_stage("python", {"path": c, "kernel": sys.executable, **tried[c], "tried": tried})
             return c
+        tried[c].setdefault("pip", False)
     raise RuntimeError("no interpreter imports torch with CUDA, sees 2 GPUs and has pip "
                        f"(is the accelerator 'GPU T4 x2'?): {tried}")
 
-def install_python_shim(py: str) -> None:
-    assert os.path.isabs(py) and not _in_pybin(py), py
-    PYBIN.mkdir(exist_ok=True)
-    scripts = {"python": f'#!/bin/sh\nexec "{py}" "$@"\n', "python3": f'#!/bin/sh\nexec "{py}" "$@"\n',
-               "pip": f'#!/bin/sh\nexec "{py}" -m pip "$@"\n'}
-    for name, body in scripts.items():
-        f = PYBIN / name
-        if f.is_symlink() or f.exists():
-            f.unlink()
-        tmp = PYBIN / f".{name}.tmp"
-        tmp.write_text(body); tmp.chmod(0o755); os.replace(tmp, f)
-    os.environ["PATH"] = str(PYBIN) + os.pathsep + os.environ["PATH"]
-    os.environ["PYTHON"] = py  # run.sh's interpreter
-    got = subprocess.run(["python", "-c", "import sys; print(sys.executable)"], capture_output=True, text=True,
-                         timeout=120).stdout.strip()
-    want = subprocess.run([py, "-c", "import sys; print(sys.executable)"], capture_output=True, text=True,
-                          timeout=120).stdout.strip()
-    assert got and got == want, f"`python` on PATH runs {got!r}, expected {want!r}"
+def verify_path_python(required: bool) -> dict:
+    # What the unmodified PATH gives the official harness for `python` / `python3`.
+    want = _probe_python(PY)
+    report = {}
+    for name in ("python", "python3"):
+        exe = shutil.which(name)
+        info = _probe_python(exe, timeout=180) if exe else {"ok": False, "error": "not on PATH"}
+        same_env = bool(info.get("ok")) and info.get("prefix") == want.get("prefix") \
+            and info.get("torch_file") == want.get("torch_file")
+        report[name] = {"which": exe, "same_env_as_PY": same_env, **info}
+    save_stage("path_python", report)
+    log("PATH python:", {k: (v["which"], v.get("executable"), v.get("cuda_devices"), v["same_env_as_PY"])
+                         for k, v in report.items()})
+    if required:
+        assert report["python"]["same_env_as_PY"], (
+            "`python` on PATH (used by the kit's run_stand.sh) is not the CUDA interpreter PY's packages are "
+            f"installed in: {report['python']}; PY={PY} {want}")
+    return report
 
 PY = resolve_python()
-install_python_shim(PY)
+os.environ["PYTHON"] = PY  # run.sh's interpreter
 log("python for every subprocess:", PY, "(kernel:", sys.executable + ")")
 '''
 

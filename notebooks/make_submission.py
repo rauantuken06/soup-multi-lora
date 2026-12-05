@@ -199,6 +199,7 @@ freeze = [l for l in sh([PY, "-m", "pip", "freeze"], timeout=120).stdout.splitli
 probe = sh([PY, "-c", "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.device_count())"],
            timeout=300).stdout.strip()
 assert probe.split()[-1] == "2", f"torch after install: {probe}"
+verify_path_python(required=True)  # run_stand.sh calls plain `python`
 save_stage("deps", {"packages": freeze, "torch_cuda_devices": probe, "model_path": model_path,
                     "seconds": round(time.time() - t0, 1)})
 print("\n".join(freeze), "\n", probe)

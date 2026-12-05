@@ -256,8 +256,7 @@ assert not service_up(), "something already answers on :8000; stop it first (cel
 assert not gpu_apps(), f"GPU processes already running: {gpu_apps()}"
 for tool in ("bash", "curl", "setsid", "git"):
     assert shutil.which(tool), f"{tool} missing (run_stand.sh needs it)"
-py = shutil.which("python")
-assert py and os.path.realpath(py) == os.path.realpath(PY), (py, PY)
+py = shutil.which("python")  # checked against PY after the installs (cell 4, verify_path_python)
 space = check_space()
 log("free space:", {k: v["free_gb"] for k, v in space.items()})
 if space["raw_out"]["dev"] == space["working"]["dev"]:
@@ -320,6 +319,7 @@ keep = ("torch", "transformers", "peft", "trl", "accelerate", "safetensors", "to
         "fastapi", "uvicorn", "pydantic", "datasets")
 freeze = [l for l in sh([PY, "-m", "pip", "freeze"], timeout=120).stdout.splitlines() if l.lower().startswith(keep)]
 ver = sh([PY, "-c", "import torch; print(torch.__version__, torch.version.cuda)"], timeout=120).stdout.strip()
+verify_path_python(required=True)  # the kit calls plain `python`
 save_stage("deps", {"packages": freeze, "torch_cuda": ver, "model_path": model_path, "prewarmed_cache": PREWARM_MODEL_CACHE,
                     "seconds": round(time.time() - t0, 1)})
 print("\n".join(freeze), "\n", ver)
