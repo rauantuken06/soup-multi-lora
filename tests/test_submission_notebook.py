@@ -118,3 +118,15 @@ def test_generated_notebooks_use_the_shared_blocks(name):
     src = "\n".join(_code(json.loads((NOTEBOOKS / name).read_text(encoding="utf-8"))))
     assert "def install_python_shim" in src and "def normalize_commit" in src
     assert "link.symlink_to(PY)" not in src
+
+
+@pytest.mark.parametrize("path", sorted(NOTEBOOKS.glob("submission_*.ipynb")), ids=lambda p: p.name)
+def test_committed_submission_notebooks_match_the_generator(path, tmp_path):
+    src = "\n".join(_code(json.loads(path.read_text(encoding="utf-8"))))
+    commit = re.search(r'COMMIT = "([0-9a-f]{40})"', src).group(1)
+    profile = re.search(r'EXPECTED_PROFILE = "([a-z-]+)"', src).group(1)
+    assert path.name == f"submission_{profile}.ipynb"
+    out = tmp_path / path.name
+    subprocess.run([sys.executable, str(NOTEBOOKS / "make_submission.py"), "--commit", commit, "--profile", profile,
+                    "--out", str(out)], check=True, capture_output=True)
+    assert out.read_text(encoding="utf-8") == path.read_text(encoding="utf-8"), f"regenerate {path.name}"

@@ -365,3 +365,44 @@ Findings from the evidence (analysis, not new measurements):
 | Terminal states | — | New test: training, export and publication failures, in both sync and async mode through the service. Every job ends `done` with a valid tar, or `failed` with 409 on `/adapter`. None is left `queued` or `running`. |
 | Isolation stage | The Phase 5 notebook had no isolation stage with dynamic admission and concurrent exports. | `test_isolation_under_dynamic_admission_and_concurrent_exports` for `adaptive-hybrid` and `optimized-shared` covers canary, garbage neighbour, 8 staggered jobs and async exports, and validates every served archive. It is notebook stage 7b. |
 | Evidence archive | `docs/evidence/official_harness_evidence.zip`: 433 files (JSON, logs, `score.md`, `ready.txt`); no adapters, tars or weights. | No tokens, credentials, keys, e-mails or personal names found. It contains the public kit dataset path (with the kit publisher's Kaggle username), the kit's SHA-256 values, the reference metrics copied into `state.json`, and the solution commit. Committed unchanged. |
+
+## Phase 5 GPU validation and release candidates (2026-12-05)
+
+**GPU validation:** `notebooks/phase5_validation.ipynb` ran on Kaggle 2 x T4 at commit `c27dba0` with
+test-only fixes. Every stage passed:
+- CPU suite on Kaggle: 672 passed;
+- GPU regression: 26 passed;
+- answer-only, fast path, isolation, export, startup and profile A/B stages.
+
+Evidence: `docs/evidence/phase5_evidence.zip`. The test-only fixes are now committed: `8a7337a` (adapter path,
+export directories) and `90d56f1` (interpreter shim, commit/pytest parsing). Measured numbers are in
+`docs/hypotheses.md` (H3, H21, H23–H25).
+
+**Official runs reported by the project owner** (open seed; raw outputs not in this repo):
+- `optimized-single`: geo-mean of ratios 1.293, with the quality gate failed. The old harness notebook
+  renamed the live results directory, which explains the failure but does not confirm it (H27).
+- `optimized-shared`: 1.128, all gates passed (H26).
+
+**Infrastructure:**
+- `notebooks/nb_common.py` holds the shared notebook code: a non-recursive interpreter shim, commit
+  normalization and pytest summary parsing.
+- `harness_run.ipynb` refuses to touch results while any `run_stand.sh` is alive.
+- `notebooks/make_submission.py` builds the brief 5.1 notebook. It runs
+  `bash run_stand.sh /kaggle/working/solution /kaggle/working/stand-out` unchanged and at most once (lock,
+  liveness check, re-attach), and sets no `SOUP_*` variable.
+
+**Production default:**
+- `PRODUCTION_PROFILE` in `src/core/config.py` is what `run.sh` runs on a clean machine. It is still `stable`
+  on this branch.
+- Release candidates: `release/adaptive-hybrid` (`acb872d`) and `release/optimized-single` (`4b85163`), each
+  with a pinned notebook (`notebooks/submission_*.ipynb`).
+- Procedure and decision rule: `docs/submission.md`. Writeup draft: `docs/writeup.md`.
+
+**No scheduler change was made.** The adaptive share policy already keeps large batch steps out of busy pools,
+which is what the official data (H26) calls for. A further scheduling change could not be measured before the
+deadline, and the only measurement available is one official run per candidate.
+
+**Tests:** `python -m pytest` gives 694 passed and 37 deselected on this branch. Each release commit gives
+692 passed and 37 deselected. `git diff --check`, `bash -n run.sh` and `py_compile` are clean.
+
+**Not run:** no official run of `adaptive-hybrid` and no clean rerun of `optimized-single` yet.

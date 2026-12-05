@@ -82,6 +82,10 @@ Training (Phase 2+):
    - Candidate profiles `optimized-single`, `optimized-shared` and `adaptive-hybrid`.
    - Validation: `notebooks/phase5_validation.ipynb`, then `notebooks/harness_run.ipynb`.
    - Backlog status: `docs/phase5_backlog.md`.
+   - GPU-validated on Kaggle (`phase5_validation.ipynb`, all stages; `docs/evidence/phase5_evidence.zip`).
+7. **Submission** (`docs/submission.md`). `PRODUCTION_PROFILE` in `src/core/config.py` is what `run.sh` runs on a clean machine.
+   - Candidates: `release/adaptive-hybrid` and `release/optimized-single`, each with a pinned `notebooks/submission_*.ipynb`.
+   - A candidate becomes the submission only if its official run passes every gate.
 
 ## Phase 5 rules
 
