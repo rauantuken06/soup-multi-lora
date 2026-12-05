@@ -406,3 +406,20 @@ deadline, and the only measurement available is one official run per candidate.
 692 passed and 37 deselected. `git diff --check`, `bash -n run.sh` and `py_compile` are clean.
 
 **Not run:** no official run of `adaptive-hybrid` and no clean rerun of `optimized-single` yet.
+
+## Final submission (2026-12-05)
+
+**Official open-seed run:** Kaggle Notebook Version #3 of `notebooks/submission_adaptive-hybrid.ipynb`, commit
+`acb872dc427af70ad7e9e4e79a4516535760aed6` (`release/adaptive-hybrid`, tag `submission-v1`), production profile
+`adaptive-hybrid`.
+- Score: **1.3268**, with every gate passed: API, quality, isolation, all four scenarios.
+- Ratios: steady 1.3465, burst 1.5909, hetero 1.1556, tiny 1.2517.
+- Jobs: 176/186 in SLA, all delivered. Ready after 24 s.
+
+These values were reported by the project owner from the notebook output. The output files themselves are not
+yet in `docs/evidence/`.
+
+The organizers' hidden-seed scoring run is separate, and its result is unknown.
+
+Development stopped here. `feat/phase5-optimization` keeps `PRODUCTION_PROFILE = "stable"`. The submitted
+code is the release commit above, which differs from `7a316a0` only in that constant.
