@@ -11,6 +11,8 @@ timeouts, no torch import in the notebook kernel (GPU work runs in subprocesses)
 import json
 from pathlib import Path
 
+from nb_common import COMMIT_BLOCK, PARSE_PYTEST_BLOCK, PY_BLOCK
+
 cells = []
 
 
@@ -138,61 +140,9 @@ def free_space() -> dict:
 def model_path() -> str:
     return load_state()["deps"]["model_path"]
 
-# ---- one verified Python interpreter for everything (pip, pytest, run.sh, the kit's `python`) ----
-# Kaggle kernels have run as /usr/bin/python3 while the GPU stack lives in /usr/local/bin/python.
-# The interpreter is chosen once (it must import torch and see 2 CUDA devices), recorded in the
-# state file, and exposed as `python`, `python3` and `pip` through a shim directory first on PATH.
-PY_CANDIDATES = [os.environ.get("SOUP_PYTHON"), "/usr/local/bin/python", shutil.which("python"),
-                 shutil.which("python3"), sys.executable]
-PYBIN = pathlib.Path("/tmp/soup-pybin")
+""" + PY_BLOCK + COMMIT_BLOCK + r"""
 
-def _probe_python(py):
-    try:
-        p = subprocess.run([py, "-c", "import sys, torch; print(sys.executable, torch.__version__, "
-                                      "torch.version.cuda, torch.cuda.device_count())"],
-                           capture_output=True, text=True, timeout=300)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return {"ok": False, "error": type(e).__name__}
-    if p.returncode != 0:
-        return {"ok": False, "error": (p.stderr.strip().splitlines() or ["?"])[-1][:200]}
-    exe, tv, cv, n = p.stdout.split()[-4:]
-    return {"ok": int(n) >= 2, "executable": exe, "torch": tv, "cuda": cv, "cuda_devices": int(n)}
-
-def resolve_python() -> str:
-    rec = load_state().get("python")
-    if rec and os.path.exists(rec["path"]):
-        return rec["path"]
-    tried, seen = {}, set()
-    for c in PY_CANDIDATES:
-        if not c or not os.path.exists(c) or os.path.realpath(c) in seen:
-            continue
-        seen.add(os.path.realpath(c))
-        tried[c] = _probe_python(c)
-        if tried[c]["ok"]:
-            save_stage("python", {"path": c, "realpath": os.path.realpath(c), "kernel": sys.executable,
-                                  **tried[c], "tried": tried})
-            return c
-    raise RuntimeError(f"no interpreter imports torch with 2 CUDA devices: {tried}")
-
-PY = resolve_python()
-PYBIN.mkdir(exist_ok=True)
-for name in ("python", "python3"):
-    link = PYBIN / name
-    if link.is_symlink() or link.exists():
-        link.unlink()
-    link.symlink_to(PY)
-(PYBIN / "pip").write_text(f'#!/bin/sh\nexec "{PY}" -m pip "$@"\n'); (PYBIN / "pip").chmod(0o755)
-if not os.environ["PATH"].startswith(str(PYBIN) + os.pathsep):
-    os.environ["PATH"] = str(PYBIN) + os.pathsep + os.environ["PATH"]
-os.environ["PYTHON"] = PY  # run.sh's interpreter
-assert os.path.realpath(shutil.which("python")) == os.path.realpath(PY), (shutil.which("python"), PY)
-log("python for every subprocess:", PY, "(kernel:", sys.executable + ")")
-
-def parse_pytest(stdout: str):
-    summary = next((l for l in reversed(stdout.splitlines()) if re.search(r"(passed|failed|error|no tests ran)", l)), "")
-    counts = {k: int(v) for v, k in re.findall(r"(\d+) (passed|failed|errors?|skipped|deselected|xfailed|xpassed)", summary)}
-    ok = counts.get("passed", 0) > 0 and not counts.get("failed") and not counts.get("error") and not counts.get("errors")
-    return summary.strip("= "), counts, ok
+""" + PARSE_PYTEST_BLOCK + r"""
 
 def run_tests(stage: str, args: list, timeout: int, gpu: bool = True, extra_env: dict | None = None) -> dict:
     if gpu and service_up():
@@ -245,7 +195,7 @@ if LOCAL_SRC:
     if SOL.exists():
         shutil.rmtree(SOL)
     shutil.copytree(LOCAL_SRC, SOL)
-elif SOL.exists() and head() and head().startswith(COMMIT):
+elif SOL.exists() and head() and commit_matches(head(), normalize_commit(COMMIT)):
     log("solution already at", head())
 else:
     if SOL.exists():
@@ -263,11 +213,11 @@ else:
                    GIT_CONFIG_VALUE_0=f"AUTHORIZATION: basic {basic}")
     try:
         sh(["git", "clone", "--quiet", REPO_URL, str(SOL)], timeout=300, env=env)
-        sh(["git", "-C", str(SOL), "checkout", "--quiet", COMMIT], timeout=60, env=env)
+        sh(["git", "-C", str(SOL), "checkout", "--quiet", normalize_commit(COMMIT)], timeout=60, env=env)
     finally:
         del env
         token = basic = None
-assert LOCAL_SRC or (head() or "").startswith(COMMIT), f"checked out {head()}, expected {COMMIT}"
+assert LOCAL_SRC or commit_matches(head(), normalize_commit(COMMIT)), f"checked out {head()}, expected {COMMIT}"
 for needed in ("src/engine/loss.py", "src/scheduler/ordering.py", "tests/gpu/test_phase5.py"):
     assert (SOL / needed).exists(), f"{needed} missing: wrong commit?"
 dirty = "n/a" if LOCAL_SRC else sh(["git", "-C", str(SOL), "status", "--porcelain"], timeout=30).stdout.strip()

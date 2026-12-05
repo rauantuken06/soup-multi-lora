@@ -17,6 +17,7 @@ import io
 import json
 import runpy
 import shutil
+import sys
 import tarfile
 import time
 from pathlib import Path
@@ -157,7 +158,14 @@ def test_notebook_smoke_driver_fails_fast_on_404(notebook):
 ])
 def test_generated_notebook_matches_its_generator(tmp_path, generator, notebook):
     shutil.copy(NOTEBOOKS / generator, tmp_path / generator)
-    runpy.run_path(str(tmp_path / generator), run_name="__main__")
+    shutil.copy(NOTEBOOKS / "nb_common.py", tmp_path / "nb_common.py")  # shared cell code
+    sys.path.insert(0, str(tmp_path))
+    try:
+        sys.modules.pop("nb_common", None)
+        runpy.run_path(str(tmp_path / generator), run_name="__main__")
+    finally:
+        sys.path.remove(str(tmp_path))
+        sys.modules.pop("nb_common", None)
     produced = (tmp_path / notebook).read_text(encoding="utf-8")
     assert produced == (NOTEBOOKS / notebook).read_text(encoding="utf-8"), f"regenerate {notebook}"
     nb = json.loads(produced)

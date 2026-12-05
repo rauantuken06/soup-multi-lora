@@ -123,7 +123,7 @@ def test_every_subprocess_uses_the_one_verified_interpreter(notebook):
     src = "\n".join("".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code")
     assert not re.search(r"\[sys\.executable\b", src), "a subprocess is launched with the kernel's interpreter"
     assert '"/usr/local/bin/python"' in src and "PY = resolve_python()" in src
-    assert 'os.environ["PYTHON"] = PY' in src  # run.sh
+    assert 'os.environ["PYTHON"] = py' in src and "install_python_shim(PY)" in src  # run.sh
     for m in re.finditer(r"\[(\w+), \"-m\", \"(?:pip|pytest)\"", src):
         assert m.group(1) == "PY", m.group(0)
     first = "".join(nb["cells"][1]["source"])

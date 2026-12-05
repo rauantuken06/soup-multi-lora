@@ -12,6 +12,8 @@ kit's own outputs. It never edits, copies over or re-implements any harness file
 import json
 from pathlib import Path
 
+from nb_common import COMMIT_BLOCK, PARSE_PYTEST_BLOCK, PY_BLOCK
+
 cells = []
 
 
@@ -174,55 +176,7 @@ def gpu_apps() -> list:
 def kit_dir() -> pathlib.Path:
     return pathlib.Path(load_state()["kit"]["dir"])
 
-# ---- one verified Python interpreter for everything (pip, pytest, run.sh, the kit's `python`) ----
-# Kaggle kernels have run as /usr/bin/python3 while the GPU stack lives in /usr/local/bin/python.
-# The interpreter is chosen once (it must import torch and see 2 CUDA devices), recorded in the
-# state file, and exposed as `python`, `python3` and `pip` through a shim directory first on PATH.
-PY_CANDIDATES = [os.environ.get("SOUP_PYTHON"), "/usr/local/bin/python", shutil.which("python"),
-                 shutil.which("python3"), sys.executable]
-PYBIN = pathlib.Path("/tmp/soup-pybin")
-
-def _probe_python(py):
-    try:
-        p = subprocess.run([py, "-c", "import sys, torch; print(sys.executable, torch.__version__, "
-                                      "torch.version.cuda, torch.cuda.device_count())"],
-                           capture_output=True, text=True, timeout=300)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return {"ok": False, "error": type(e).__name__}
-    if p.returncode != 0:
-        return {"ok": False, "error": (p.stderr.strip().splitlines() or ["?"])[-1][:200]}
-    exe, tv, cv, n = p.stdout.split()[-4:]
-    return {"ok": int(n) >= 2, "executable": exe, "torch": tv, "cuda": cv, "cuda_devices": int(n)}
-
-def resolve_python() -> str:
-    rec = load_state().get("python")
-    if rec and os.path.exists(rec["path"]):
-        return rec["path"]
-    tried, seen = {}, set()
-    for c in PY_CANDIDATES:
-        if not c or not os.path.exists(c) or os.path.realpath(c) in seen:
-            continue
-        seen.add(os.path.realpath(c))
-        tried[c] = _probe_python(c)
-        if tried[c]["ok"]:
-            save_stage("python", {"path": c, "realpath": os.path.realpath(c), "kernel": sys.executable,
-                                  **tried[c], "tried": tried})
-            return c
-    raise RuntimeError(f"no interpreter imports torch with 2 CUDA devices: {tried}")
-
-PY = resolve_python()
-PYBIN.mkdir(exist_ok=True)
-for name in ("python", "python3"):
-    link = PYBIN / name
-    if link.is_symlink() or link.exists():
-        link.unlink()
-    link.symlink_to(PY)
-(PYBIN / "pip").write_text(f'#!/bin/sh\nexec "{PY}" -m pip "$@"\n'); (PYBIN / "pip").chmod(0o755)
-if not os.environ["PATH"].startswith(str(PYBIN) + os.pathsep):
-    os.environ["PATH"] = str(PYBIN) + os.pathsep + os.environ["PATH"]
-os.environ["PYTHON"] = PY  # run.sh's interpreter
-assert os.path.realpath(shutil.which("python")) == os.path.realpath(PY), (shutil.which("python"), PY)
-log("python for every subprocess:", PY, "(kernel:", sys.executable + ")")
+""" + PY_BLOCK + COMMIT_BLOCK + r"""
 
 def free_gb(path) -> float:
     return shutil.disk_usage(path).free / 2**30
@@ -321,7 +275,7 @@ if LOCAL_SRC:
     if SOL.exists():
         shutil.rmtree(SOL)
     shutil.copytree(LOCAL_SRC, SOL)
-elif SOL.exists() and head() and head().startswith(COMMIT):
+elif SOL.exists() and head() and commit_matches(head(), normalize_commit(COMMIT)):
     log("solution already at", head())
 else:
     if SOL.exists():
@@ -339,11 +293,11 @@ else:
                    GIT_CONFIG_VALUE_0=f"AUTHORIZATION: basic {basic}")
     try:
         sh(["git", "clone", "--quiet", REPO_URL, str(SOL)], timeout=300, env=env)
-        sh(["git", "-C", str(SOL), "checkout", "--quiet", COMMIT], timeout=60, env=env)
+        sh(["git", "-C", str(SOL), "checkout", "--quiet", normalize_commit(COMMIT)], timeout=60, env=env)
     finally:
         del env
         token = basic = None
-assert LOCAL_SRC or (head() or "").startswith(COMMIT), f"checked out {head()}, expected {COMMIT}"
+assert LOCAL_SRC or commit_matches(head(), normalize_commit(COMMIT)), f"checked out {head()}, expected {COMMIT}"
 assert (SOL / "run.sh").exists(), "run.sh missing: wrong commit?"
 dirty = sh(["git", "-C", str(SOL), "status", "--porcelain"], timeout=30, check=False).stdout.strip() if not LOCAL_SRC else "n/a"
 assert not dirty or LOCAL_SRC, f"solution checkout is not clean: {dirty[:500]}"
@@ -539,8 +493,26 @@ def finalize(prof, t0, rc, aborted, watcher):
     assert freed, f"GPU processes still present after the run: {gpu_apps()}"
     assert not kit_after[1] and not kit_after[2], "the harness kit changed during the run"
 
+def live_harness() -> list:
+    # Any run_stand.sh still alive (ours from before a kernel restart, or a duplicate). Its results
+    # directory is in use: it must never be renamed, overwritten or deleted.
+    p = sh(["pgrep", "-f", "run_stand.sh"], timeout=30, check=False)
+    pids = [int(x) for x in p.stdout.split() if int(x) != os.getpid()]
+    info = json.loads((PRIVATE / "harness.json").read_text()) if (PRIVATE / "harness.json").exists() else None
+    if info:
+        try:
+            os.kill(info["pid"], 0)
+            pids.append(info["pid"])
+        except ProcessLookupError:
+            pass
+    return sorted(set(pids))
+
 def run_profile(prof):
     run_dir = RAW_OUT / prof
+    busy = live_harness()
+    if busy:
+        raise RuntimeError(f"a harness run is still active (pids {busy}); re-attach with cell 7b or abort it "
+                           "with cell 7c. Nothing was started, renamed or deleted.")
     if run_dir.exists():
         # Never copy a previous run. Its evidence is recorded by finalize(); if it is not, keep it
         # aside by a rename on the same filesystem (no copy) and record that.
